@@ -2,13 +2,13 @@ import React, { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Briefcase,
   Menu,
   X,
   ArrowRight,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { ThemeToggle } from '../common/ThemeToggle.jsx';
+import { BrandLogo } from '../common/BrandLogo.jsx';
 
 export const Navbar = () => {
   const location = useLocation();
@@ -47,14 +47,10 @@ export const Navbar = () => {
           }}
           className="flex items-center gap-3 group focus:outline-none"
         >
-          <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25 group-hover:scale-105 transition-transform shrink-0">
-            <Briefcase className="w-5 h-5" />
-          </div>
-          <div className="flex flex-col">
-            <span className="font-bold text-base sm:text-lg text-slate-900 dark:text-white tracking-tight">
-              Ai Job Agent
-            </span>
-          </div>
+          <BrandLogo
+            size="lg"
+            wordmarkClassName="font-bold text-base sm:text-lg text-slate-900 dark:text-white tracking-tight"
+          />
         </Link>
 
         {/* Desktop Navigation Links */}

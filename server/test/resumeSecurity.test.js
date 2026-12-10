@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import {
   ALLOWED_EXTENSIONS,
   ALLOWED_MIME_TYPES,
+  UNSUPPORTED_FORMAT_MESSAGE,
   detectFileFormat,
   validateResumeBuffer,
 } from '../src/middleware/uploadMiddleware.js';
@@ -59,6 +60,11 @@ const PHP_SCRIPT_BUFFER = Buffer.from(
 const SHELL_SCRIPT_BUFFER = Buffer.from(
   '#!/bin/bash\nrm -rf /tmp/data\necho "exploit"\n# padding bytes 1234567890'
 );
+
+const LEGACY_DOC_BUFFER = Buffer.concat([
+  Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+  Buffer.from(' Legacy Microsoft Word 97-2003 OLE binary document payload padding bytes 1234567890'),
+]);
 
 // Helper to mock express req/res
 const createMockReqRes = (user = null, file = null, body = {}) => {
@@ -410,6 +416,107 @@ describe('Resume Upload Security & Privacy Tests', () => {
       } finally {
         User.findOne = originalUserFindOne;
         Resume.findOne = originalResumeFindOne;
+      }
+    });
+  });
+
+  describe('5. Legacy .doc Rejection & Format Policy (H2)', () => {
+    test('excludes .doc and application/msword from allowed upload configuration', () => {
+      assert.deepEqual(ALLOWED_EXTENSIONS, ['.pdf', '.docx']);
+      assert.equal(ALLOWED_EXTENSIONS.includes('.doc'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(ALLOWED_MIME_TYPES, '.doc'), false);
+      assert.equal(
+        UNSUPPORTED_FORMAT_MESSAGE,
+        'Only PDF (.pdf) and Word (.docx) documents are supported.'
+      );
+    });
+
+    test('rejects .doc files with clear client-facing message in validateResumeBuffer', () => {
+      const result = validateResumeBuffer(LEGACY_DOC_BUFFER, 'resume.doc', 'application/msword');
+      assert.equal(result.valid, false);
+      assert.equal(result.code, 'INVALID_FILE_TYPE');
+      assert.equal(result.error, 'Only PDF (.pdf) and Word (.docx) documents are supported.');
+    });
+
+    test('rejects application/msword MIME even when disguised with .docx extension', () => {
+      const result = validateResumeBuffer(VALID_DOCX_BUFFER, 'resume.docx', 'application/msword');
+      assert.equal(result.valid, false);
+      assert.equal(result.code, 'INVALID_FILE_TYPE');
+      assert.equal(result.error, 'Only PDF (.pdf) and Word (.docx) documents are supported.');
+    });
+
+    test('rejects legacy OLE binary .doc payload even when renamed to .docx or .pdf', () => {
+      assert.equal(detectFileFormat(LEGACY_DOC_BUFFER), 'doc');
+
+      const renamedDocx = validateResumeBuffer(
+        LEGACY_DOC_BUFFER,
+        'resume.docx',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      assert.equal(renamedDocx.valid, false);
+      assert.equal(renamedDocx.code, 'INVALID_FILE_TYPE');
+      assert.equal(renamedDocx.error, 'Only PDF (.pdf) and Word (.docx) documents are supported.');
+
+      const renamedPdf = validateResumeBuffer(LEGACY_DOC_BUFFER, 'resume.pdf', 'application/pdf');
+      assert.equal(renamedPdf.valid, false);
+      assert.equal(renamedPdf.code, 'INVALID_FILE_TYPE');
+      assert.equal(renamedPdf.error, 'Only PDF (.pdf) and Word (.docx) documents are supported.');
+    });
+
+    test('rejects .doc and application/msword via HTTP upload middleware before controller/Cloudinary runs', async () => {
+      const { default: app } = await import('../src/app.js');
+      const origNodeEnv = process.env.NODE_ENV;
+      const origBypass = process.env.ALLOW_DEV_AUTH_BYPASS;
+      const origRender = process.env.RENDER;
+      const origVercel = process.env.VERCEL;
+      const origUserFindOne = User.findOne;
+
+      let userFindCalled = false;
+      User.findOne = async () => {
+        userFindCalled = true;
+        return null;
+      };
+
+      process.env.NODE_ENV = 'test';
+      process.env.ALLOW_DEV_AUTH_BYPASS = 'true';
+      delete process.env.RENDER;
+      delete process.env.VERCEL;
+
+      const formData = new FormData();
+      formData.append(
+        'file',
+        new Blob([LEGACY_DOC_BUFFER], { type: 'application/msword' }),
+        'legacy_resume.doc'
+      );
+
+      const expressServer = app.listen(0);
+      try {
+        const port = expressServer.address().port;
+        const response = await fetch(`http://127.0.0.1:${port}/api/resumes/upload`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer demo-token-doc-reject-test',
+          },
+          body: formData,
+        });
+        const body = await response.json();
+
+        assert.equal(response.status, 400);
+        assert.equal(body.success, false);
+        assert.equal(body.error, 'INVALID_FILE_TYPE');
+        assert.equal(body.message, 'Only PDF (.pdf) and Word (.docx) documents are supported.');
+        assert.equal(userFindCalled, false, 'handleResumeUpload must reject before uploadResume controller runs');
+      } finally {
+        expressServer.close();
+        User.findOne = origUserFindOne;
+        if (origNodeEnv !== undefined) process.env.NODE_ENV = origNodeEnv;
+        else delete process.env.NODE_ENV;
+        if (origBypass !== undefined) process.env.ALLOW_DEV_AUTH_BYPASS = origBypass;
+        else delete process.env.ALLOW_DEV_AUTH_BYPASS;
+        if (origRender !== undefined) process.env.RENDER = origRender;
+        else delete process.env.RENDER;
+        if (origVercel !== undefined) process.env.VERCEL = origVercel;
+        else delete process.env.VERCEL;
       }
     });
   });

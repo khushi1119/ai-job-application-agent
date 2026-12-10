@@ -13,6 +13,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
+import { BrandLogo } from '../common/BrandLogo.jsx';
 
 // Essential navigation items
 export const primaryNavItems = [
@@ -89,16 +90,11 @@ export const Sidebar = ({
           className="flex items-center gap-3 group focus:outline-none"
           onClick={onClose}
         >
-          <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25 shrink-0 group-hover:scale-105 transition-transform">
-            <Briefcase className="w-5 h-5" />
-          </div>
-          {!isCollapsed && (
-            <div className="flex flex-col">
-              <span className="font-bold text-base text-white tracking-tight flex items-center gap-1">
-                Ai Job Agent
-              </span>
-            </div>
-          )}
+          <BrandLogo
+            size="md"
+            showWordmark={!isCollapsed}
+            wordmarkClassName="font-bold text-base text-white tracking-tight flex items-center gap-1"
+          />
         </Link>
 
         {/* Desktop Collapse Toggle */}

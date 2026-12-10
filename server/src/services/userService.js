@@ -11,53 +11,118 @@ export const findOrCreateUserFromFirebase = async (firebaseUser) => {
     throw new Error('Valid Firebase user data with uid is required');
   }
 
-  const firebaseUid = firebaseUser.uid;
-  const email = (firebaseUser.email || `${firebaseUid}@app.user`).toLowerCase().trim();
-  const name = (firebaseUser.name || firebaseUser.displayName || '').trim();
-  const authProvider =
-    firebaseUser.firebase?.sign_in_provider ||
-    (firebaseUser.isDemo ? 'demo' : 'password');
+  const firebaseUid = String(firebaseUser.uid).trim();
+  if (!firebaseUid) {
+    throw new Error('Valid Firebase user data with uid is required');
+  }
 
-  // Search for existing user in MongoDB by firebaseUid
+  const rawEmail =
+    typeof firebaseUser.email === 'string' ? firebaseUser.email.trim().toLowerCase() : '';
+  const fallbackEmail = rawEmail || `${firebaseUid}@app.user`;
+
+  const rawName =
+    typeof firebaseUser.name === 'string'
+      ? firebaseUser.name.trim()
+      : typeof firebaseUser.displayName === 'string'
+      ? firebaseUser.displayName.trim()
+      : '';
+
+  const explicitAuthProvider =
+    typeof firebaseUser.firebase?.sign_in_provider === 'string' &&
+    firebaseUser.firebase.sign_in_provider.trim()
+      ? firebaseUser.firebase.sign_in_provider.trim()
+      : firebaseUser.isDemo
+      ? 'demo'
+      : '';
+  const defaultAuthProvider = explicitAuthProvider || 'password';
+
+  const syncExistingUserFields = async (userDoc) => {
+    if (!userDoc) return userDoc;
+
+    let hasChanges = false;
+
+    // Only update email when Firebase provides a real non-empty email address
+    if (rawEmail && userDoc.email !== rawEmail) {
+      userDoc.email = rawEmail;
+      hasChanges = true;
+    }
+
+    // Preserve existing non-empty user name; only backfill when currently empty
+    if (rawName && !userDoc.name) {
+      userDoc.name = rawName;
+      hasChanges = true;
+    }
+
+    // Preserve existing provider unless missing or upgrading from default 'password'
+    if (
+      explicitAuthProvider &&
+      (!userDoc.authProvider ||
+        (userDoc.authProvider === 'password' && explicitAuthProvider !== 'password'))
+    ) {
+      userDoc.authProvider = explicitAuthProvider;
+      hasChanges = true;
+    }
+
+    if (hasChanges && typeof userDoc.save === 'function') {
+      await userDoc.save();
+      logger.info(`Synchronized MongoDB user details for Firebase UID: ${firebaseUid}`);
+    }
+
+    return userDoc;
+  };
+
+  // Fast path for existing users (preserves read-only query path and test compatibility)
   let user = await User.findOne({ firebaseUid });
 
+  if (user) {
+    return syncExistingUserFields(user);
+  }
+
+  // Atomic upsert for concurrent first-time logins, with E11000 race recovery
+  try {
+    logger.info(`Ensuring MongoDB user record for Firebase UID: ${firebaseUid}`);
+    user = await User.findOneAndUpdate(
+      { firebaseUid },
+      {
+        $setOnInsert: {
+          firebaseUid,
+          name: rawName,
+          email: fallbackEmail,
+          authProvider: defaultAuthProvider,
+          profileId: null,
+          onboardingCompleted: false,
+        },
+      },
+      {
+        upsert: true,
+        new: true,
+        setDefaultsOnInsert: true,
+      }
+    );
+  } catch (error) {
+    const isDuplicateKeyError =
+      error?.code === 11000 ||
+      error?.codeName === 'DuplicateKey' ||
+      (typeof error?.message === 'string' && error.message.includes('E11000'));
+
+    if (!isDuplicateKeyError) {
+      throw error;
+    }
+
+    logger.warn(
+      `Handled concurrent user creation race (E11000) for Firebase UID: ${firebaseUid}`
+    );
+    user = await User.findOne({ firebaseUid });
+    if (!user) {
+      throw error;
+    }
+  }
+
   if (!user) {
-    logger.info(`Creating new MongoDB user record for Firebase UID: ${firebaseUid}`);
-    user = await User.create({
-      firebaseUid,
-      name,
-      email,
-      authProvider,
-      profileId: null,
-      onboardingCompleted: false,
-    });
-    return user;
+    user = await User.findOne({ firebaseUid });
   }
 
-  // Synchronize details if newly available from Firebase
-  let hasChanges = false;
-
-  if (email && user.email !== email) {
-    user.email = email;
-    hasChanges = true;
-  }
-
-  if (name && !user.name) {
-    user.name = name;
-    hasChanges = true;
-  }
-
-  if (authProvider && (!user.authProvider || user.authProvider === 'password')) {
-    user.authProvider = authProvider;
-    hasChanges = true;
-  }
-
-  if (hasChanges) {
-    await user.save();
-    logger.info(`Synchronized MongoDB user details for Firebase UID: ${firebaseUid}`);
-  }
-
-  return user;
+  return syncExistingUserFields(user);
 };
 
 /**

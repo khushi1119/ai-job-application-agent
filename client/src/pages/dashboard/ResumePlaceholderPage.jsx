@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   FileText,
   ExternalLink,
@@ -10,18 +10,25 @@ import {
   Loader2,
   UploadCloud,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { resumeService } from '../../services/api.js';
 import { UpdateResumeModal } from '../../components/dashboard/UpdateResumeModal.jsx';
+import { getResumeParsingStatus, runRetryExtraction } from '../../utils/resumeHelpers.js';
 
 export const ResumePlaceholderPage = () => {
+  const { syncUser } = useAuth();
+  const isRetryingRef = useRef(false);
   const [resume, setResume] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [fetchError, setFetchError] = useState(null);
+  const [isRetryingParsing, setIsRetryingParsing] = useState(false);
+  const [retryError, setRetryError] = useState('');
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
 
   const fetchResume = useCallback(async () => {
     setIsLoading(true);
     setFetchError(null);
+    setRetryError('');
     try {
       const res = await resumeService.getMyResume();
       setResume(res?.data?.resume || null);
@@ -32,6 +39,35 @@ export const ResumePlaceholderPage = () => {
       setIsLoading(false);
     }
   }, []);
+
+  const handleRetryParsing = async () => {
+    if (isRetryingRef.current || isRetryingParsing || !resume) return;
+
+    isRetryingRef.current = true;
+    setIsRetryingParsing(true);
+    setRetryError('');
+
+    try {
+      const result = await runRetryExtraction({
+        currentResume: resume,
+        isBusy: false,
+        extractResumeFn: () => resumeService.extractResume(),
+        syncUserFn: syncUser,
+        onRefreshFn: fetchResume,
+      });
+
+      if (result.success) {
+        if (result.resume) {
+          setResume(result.resume);
+        }
+      } else {
+        setRetryError(result.error);
+      }
+    } finally {
+      setIsRetryingParsing(false);
+      isRetryingRef.current = false;
+    }
+  };
 
   useEffect(() => {
     fetchResume();
@@ -112,14 +148,34 @@ export const ResumePlaceholderPage = () => {
             </span>
           ),
           note: (
-            <div className="p-4 rounded-xl bg-red-50/60 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 flex items-start gap-3">
-              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
-              <div className="text-xs text-red-900 dark:text-red-100 leading-relaxed space-y-0.5">
-                <span className="font-bold block text-red-950 dark:text-red-200">Could not extract details</span>
-                <p className="text-red-700 dark:text-red-300">
-                  We could not parse text from this document. Click Update Resume to upload a clean PDF or Word file.
-                </p>
+            <div className="p-4 rounded-xl bg-red-50/60 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+                <div className="text-xs text-red-900 dark:text-red-100 leading-relaxed space-y-0.5">
+                  <span className="font-bold block text-red-950 dark:text-red-200">Could not extract details</span>
+                  <p className="text-red-700 dark:text-red-300">
+                    Your resume file is stored safely. Retry AI parsing without re-uploading, or click Update Resume for a new file.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleRetryParsing}
+                disabled={isRetryingParsing}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-xs font-semibold rounded-xl transition-colors shadow-sm shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isRetryingParsing ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Retrying AI Parsing...</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry AI Parsing</span>
+                  </>
+                )}
+              </button>
             </div>
           ),
         };
@@ -133,14 +189,34 @@ export const ResumePlaceholderPage = () => {
             </span>
           ),
           note: (
-            <div className="p-4 rounded-xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 flex items-start gap-3">
-              <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
-              <div className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed space-y-0.5">
-                <span className="font-bold block text-amber-950 dark:text-amber-200">Queued for extraction</span>
-                <p className="text-amber-700 dark:text-amber-300">
-                  Document is saved safely and queued for profile information extraction.
-                </p>
+            <div className="p-4 rounded-xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+                <div className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed space-y-0.5">
+                  <span className="font-bold block text-amber-950 dark:text-amber-200">Queued for extraction</span>
+                  <p className="text-amber-700 dark:text-amber-300">
+                    Document is saved safely and ready for AI profile extraction.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleRetryParsing}
+                disabled={isRetryingParsing}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-xl transition-colors shadow-sm shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isRetryingParsing ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Analyzing Resume...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Retry AI Parsing</span>
+                  </>
+                )}
+              </button>
             </div>
           ),
         };
@@ -148,7 +224,7 @@ export const ResumePlaceholderPage = () => {
   };
 
   const statusConfig = resume
-    ? getParsingStatusConfig(resume?.parsed?.parsingStatus)
+    ? getParsingStatusConfig(getResumeParsingStatus(resume))
     : null;
 
   return (
@@ -267,6 +343,13 @@ export const ResumePlaceholderPage = () => {
           {/* Parsed highlights / parsing status note */}
           {statusConfig?.note}
 
+          {retryError && (
+            <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-500 dark:text-red-400" />
+              <span>{retryError}</span>
+            </div>
+          )}
+
           {/* Details & Actions */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-1">
             <span className="text-xs text-slate-400 dark:text-slate-500">
@@ -287,8 +370,12 @@ export const ResumePlaceholderPage = () => {
 
               <button
                 type="button"
-                onClick={() => setIsUpdateModalOpen(true)}
-                className="flex-1 sm:flex-initial px-5 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs sm:text-sm font-semibold rounded-xl shadow-sm transition-colors flex items-center justify-center gap-1.5"
+                onClick={() => {
+                  setRetryError('');
+                  setIsUpdateModalOpen(true);
+                }}
+                disabled={isRetryingParsing}
+                className="flex-1 sm:flex-initial px-5 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs sm:text-sm font-semibold rounded-xl shadow-sm transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Update Resume</span>

@@ -6,15 +6,19 @@ import {
   AlertCircle,
   X,
   Sparkles,
+  RefreshCw,
 } from 'lucide-react';
 import { resumeService } from '../../services/api.js';
+import { runModalUploadOrRetry } from '../../utils/resumeHelpers.js';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export const UpdateResumeModal = ({ isOpen, onClose, onResumeUpdated }) => {
   const fileInputRef = useRef(null);
+  const isProcessingRef = useRef(false);
   const [selectedFile, setSelectedFile] = useState(null);
+  const [hasUploadedSelectedFile, setHasUploadedSelectedFile] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -46,9 +50,11 @@ export const UpdateResumeModal = ({ isOpen, onClose, onResumeUpdated }) => {
   };
 
   const handleFileChange = (e) => {
+    if (isUploading || isProcessingRef.current) return;
     const file = e.target.files?.[0];
     if (file && validateFile(file)) {
       setSelectedFile(file);
+      setHasUploadedSelectedFile(false);
     }
   };
 
@@ -65,58 +71,63 @@ export const UpdateResumeModal = ({ isOpen, onClose, onResumeUpdated }) => {
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
+    if (isUploading || isProcessingRef.current) return;
     const file = e.dataTransfer.files?.[0];
     if (file && validateFile(file)) {
       setSelectedFile(file);
+      setHasUploadedSelectedFile(false);
     }
   };
 
   const handleUploadAndParse = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || isProcessingRef.current || isUploading) return;
 
+    isProcessingRef.current = true;
     setIsUploading(true);
     setErrorMessage('');
-    setStatusStep('uploading');
-    setUploadProgress(10);
+    setStatusStep(hasUploadedSelectedFile ? 'parsing' : 'uploading');
+    setUploadProgress(hasUploadedSelectedFile ? 100 : 10);
 
     try {
-      // 1. Upload to Cloudinary & MongoDB via backend API
-      await resumeService.uploadResume(selectedFile, (progress) => {
-        setUploadProgress(progress);
+      const result = await runModalUploadOrRetry({
+        file: selectedFile,
+        alreadyUploaded: hasUploadedSelectedFile,
+        isBusy: false,
+        uploadResumeFn: async (file) => {
+          const resp = await resumeService.uploadResume(file, (progress) => {
+            setUploadProgress(progress);
+          });
+          setStatusStep('parsing');
+          setUploadProgress(100);
+          return resp;
+        },
+        extractResumeFn: () => resumeService.extractResume(),
+        onResumeUpdatedFn: onResumeUpdated,
       });
 
-      // 2. Run real Gemini extraction
-      setStatusStep('parsing');
-      setUploadProgress(100);
-      await resumeService.extractResume();
+      setHasUploadedSelectedFile(result.uploadCompleted);
 
-      // 3. Mark success
-      setStatusStep('done');
-      setIsSuccess(true);
-
-      // 4. Trigger parent dashboard reload
-      if (onResumeUpdated) {
-        await onResumeUpdated();
+      if (result.success) {
+        setStatusStep('done');
+        setIsSuccess(true);
+        setTimeout(() => {
+          handleClose();
+        }, 1400);
+      } else {
+        console.error('Update resume error:', result.error);
+        setErrorMessage(result.error);
+        setStatusStep('');
       }
-
-      // Close modal after brief feedback
-      setTimeout(() => {
-        handleClose();
-      }, 1400);
-    } catch (err) {
-      console.error('Update resume error:', err);
-      setErrorMessage(
-        err.message || 'Failed to process resume. Please verify your document and try again.'
-      );
-      setStatusStep('');
     } finally {
       setIsUploading(false);
+      isProcessingRef.current = false;
     }
   };
 
   const handleClose = () => {
-    if (isUploading) return;
+    if (isUploading || isProcessingRef.current) return;
     setSelectedFile(null);
+    setHasUploadedSelectedFile(false);
     setErrorMessage('');
     setIsSuccess(false);
     setStatusStep('');
@@ -199,7 +210,10 @@ export const UpdateResumeModal = ({ isOpen, onClose, onResumeUpdated }) => {
                       <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                         {selectedFile.name}
                       </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">{formatFileSize(selectedFile.size)}</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {formatFileSize(selectedFile.size)}
+                        {hasUploadedSelectedFile ? ' • Uploaded (ready for AI parsing)' : ''}
+                      </p>
                     </div>
                   </div>
                   {!isUploading && (
@@ -208,6 +222,8 @@ export const UpdateResumeModal = ({ isOpen, onClose, onResumeUpdated }) => {
                       onClick={(e) => {
                         e.stopPropagation();
                         setSelectedFile(null);
+                        setHasUploadedSelectedFile(false);
+                        setErrorMessage('');
                       }}
                       className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
                     >
@@ -285,6 +301,11 @@ export const UpdateResumeModal = ({ isOpen, onClose, onResumeUpdated }) => {
                   <>
                     <Sparkles className="w-4 h-4 animate-spin" />
                     <span>Processing...</span>
+                  </>
+                ) : hasUploadedSelectedFile ? (
+                  <>
+                    <RefreshCw className="w-4 h-4" />
+                    <span>Retry AI Parsing</span>
                   </>
                 ) : (
                   <span>Upload &amp; Update</span>

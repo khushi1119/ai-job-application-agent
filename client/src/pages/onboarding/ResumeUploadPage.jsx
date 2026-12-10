@@ -8,14 +8,26 @@ import {
   AlertCircle,
   X,
   ArrowRight,
-  Briefcase,
   LogOut,
   RefreshCw,
   Sparkles,
+  Clock,
+  Loader2,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { resumeService } from '../../services/api.js';
 import { ThemeToggle } from '../../components/common/ThemeToggle.jsx';
+import { BrandLogo } from '../../components/common/BrandLogo.jsx';
+import {
+  getResumeParsingStatus,
+  canRetryResumeExtraction,
+  formatResumeActionError,
+  runUploadAndExtract,
+  runRetryExtraction,
+  runOnboardingContinue,
+  withResumeParsingStatus,
+  ONBOARDING_PROCESSING_SUBTITLE,
+} from '../../utils/resumeHelpers.js';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
 const ALLOWED_MIME_TYPES = [
@@ -122,59 +134,42 @@ export const ResumeUploadPage = () => {
     setUploadProgress(15);
     setUploadError('');
     setValidationError('');
-
-    const isReplacing = Boolean(uploadedResume);
     setSelectedFile(fileToUpload);
 
     try {
       const uploadStartTime = performance.now();
+      const result = await runUploadAndExtract({
+        file: fileToUpload,
+        currentResume: uploadedResume,
+        isBusy: false,
+        uploadResumeFn: (file) =>
+          resumeService.uploadResume(file, (progress) => setUploadProgress(progress)),
+        extractResumeFn: () => {
+          const uploadDuration = Math.round(performance.now() - uploadStartTime);
+          console.log(`[ResumeUpload] File upload completed in ${uploadDuration}ms`);
+          return resumeService.extractResume();
+        },
+        onUploadSaved: (savedDoc) => {
+          setUploadProgress(100);
+          setIsUploading(false);
+          setIsExtracting(true);
+          setUploadedResume(withResumeParsingStatus(savedDoc, 'processing'));
+          setSelectedFile(null);
+        },
+        syncUserFn: syncUser,
+      });
 
-      // 1. Upload file buffer to Cloudinary & persist new/updated document in MongoDB
-      const uploadResponse = await resumeService.uploadResume(
-        fileToUpload,
-        (progress) => setUploadProgress(progress)
-      );
-
-      const uploadDuration = Math.round(performance.now() - uploadStartTime);
-      console.log(`[ResumeUpload] File upload completed in ${uploadDuration}ms`);
-
-      const savedDoc = uploadResponse?.data?.resume;
-      setUploadProgress(100);
-      setIsUploading(false);
-      setIsExtracting(true);
-
-      const extractStartTime = performance.now();
-
-      // 2. Extract structured data with Gemini AI & update candidate Profile
-      const extractResponse = await resumeService.extractResume();
-
-      const extractDuration = Math.round(performance.now() - extractStartTime);
-      console.log(`[ResumeUpload] AI extraction completed in ${extractDuration}ms`);
-
-      const finalResume = extractResponse?.data?.resume || savedDoc || {
-        fileName: fileToUpload.name,
-        fileSize: fileToUpload.size,
-        fileType: fileToUpload.type,
-        version: (uploadedResume?.version || 1) + 1,
-        uploadedAt: new Date().toISOString(),
-      };
-
-      // Non-blocking user synchronization so UI immediately reflects extracted state
-      if (syncUser) {
-        syncUser().catch((syncErr) => console.warn('[ResumeUpload] Background user sync notice:', syncErr));
+      if (result.success) {
+        setUploadedResume(result.resume);
+        setSelectedFile(null);
+      } else {
+        setUploadError(result.error || 'Failed to process resume. Please verify your document and try again.');
+        if (result.uploadSucceeded && result.resume) {
+          // Retain the uploaded resume in state so the user can retry parsing without re-uploading
+          setUploadedResume(result.resume);
+        }
+        setSelectedFile(null);
       }
-
-      // 3. Update uploaded resume state strictly with the NEW resume
-      setUploadedResume(finalResume);
-      setSelectedFile(null);
-    } catch (err) {
-      console.error('Resume upload/extraction failed:', err);
-      setUploadError(err.message || 'Failed to process resume. Please verify your document and try again.');
-      if (isReplacing) {
-        // Invalidate stale resume on replacement failure so old data is not used for continuation
-        setUploadedResume(null);
-      }
-      setSelectedFile(null);
     } finally {
       setIsUploading(false);
       setIsExtracting(false);
@@ -182,6 +177,46 @@ export const ResumeUploadPage = () => {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
+    }
+  };
+
+  // Retry Gemini extraction against the already-uploaded resume without re-uploading
+  const handleRetryParsing = async () => {
+    if (!uploadedResume || isProcessingRef.current || isUploading || isExtracting) return;
+
+    isProcessingRef.current = true;
+    setIsExtracting(true);
+    setUploadError('');
+    setValidationError('');
+
+    try {
+      const result = await runRetryExtraction({
+        currentResume: uploadedResume,
+        isBusy: false,
+        extractResumeFn: () => resumeService.extractResume(),
+        syncUserFn: syncUser,
+      });
+
+      if (result.success) {
+        setUploadedResume(result.resume);
+      } else {
+        setUploadError(result.error);
+        if (result.status === 409) {
+          try {
+            const latest = await resumeService.getMyResume();
+            if (latest?.data?.resume) {
+              setUploadedResume(latest.data.resume);
+            }
+          } catch {
+            // Keep existing state if refresh fails
+          }
+        } else if (result.resume) {
+          setUploadedResume(result.resume);
+        }
+      }
+    } finally {
+      setIsExtracting(false);
+      isProcessingRef.current = false;
     }
   };
 
@@ -268,47 +303,98 @@ export const ResumeUploadPage = () => {
   };
 
   const handleContinue = async () => {
-    if (isUploading || isExtracting || !uploadedResume) return;
+    if (isProcessingRef.current || isUploading || isExtracting || !uploadedResume) return;
 
-    // If resume details already extracted, proceed directly to profile setup
-    if (uploadedResume?.parsed?.extractedData || uploadedResume?.parsed?.parsingStatus === 'success') {
+    const currentStatus = getResumeParsingStatus(uploadedResume);
+    if (currentStatus === 'success') {
       navigate('/onboarding/profile');
       return;
     }
 
-    // Fallback: If extraction hasn't run on existing resume, extract before proceeding
+    isProcessingRef.current = true;
     setIsExtracting(true);
     setUploadError('');
 
     try {
-      const fallbackExtractStart = performance.now();
-      await resumeService.extractResume();
-      const fallbackDuration = Math.round(performance.now() - fallbackExtractStart);
-      console.log(`[ResumeUpload] Fallback AI extraction completed in ${fallbackDuration}ms`);
+      const result = await runOnboardingContinue({
+        uploadedResume,
+        isBusy: false,
+        extractResumeFn: () => resumeService.extractResume(),
+        syncUserFn: syncUser,
+      });
 
-      if (syncUser) {
-        syncUser().catch((syncErr) => console.warn('[ResumeUpload] Background user sync notice:', syncErr));
+      if (result.resume) {
+        setUploadedResume(result.resume);
       }
-      navigate('/onboarding/profile');
-    } catch (err) {
-      console.warn('Extraction notice, proceeding to profile:', err);
-      navigate('/onboarding/profile');
+
+      if (result.shouldNavigate) {
+        navigate('/onboarding/profile');
+      } else {
+        setUploadError(result.error || formatResumeActionError('AI extraction failed. Please retry.'));
+      }
     } finally {
       setIsExtracting(false);
+      isProcessingRef.current = false;
     }
   };
+
+  const parsingStatus = getResumeParsingStatus(uploadedResume);
+  const canRetry = canRetryResumeExtraction(uploadedResume);
+
+  const statusCardStyles = {
+    success: {
+      container:
+        'bg-emerald-50/60 dark:bg-emerald-950/40 border-emerald-200/80 dark:border-emerald-800/60',
+      iconBox:
+        'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-600 dark:text-emerald-400',
+      fileBox: 'border-emerald-200/60 dark:border-emerald-800/60',
+      title: 'Resume details extracted',
+      subtitle: 'Ready to review and complete your profile',
+      Icon: CheckCircle2,
+    },
+    failed: {
+      container:
+        'bg-amber-50/60 dark:bg-amber-950/30 border-amber-200/80 dark:border-amber-800/60',
+      iconBox:
+        'bg-red-100 dark:bg-red-900/60 text-red-600 dark:text-red-400',
+      fileBox: 'border-amber-200/60 dark:border-amber-800/60',
+      title: 'Resume saved, AI parsing failed',
+      subtitle: 'Your file is stored safely. Retry AI parsing without uploading again.',
+      Icon: AlertCircle,
+    },
+    pending: {
+      container:
+        'bg-amber-50/60 dark:bg-amber-950/30 border-amber-200/80 dark:border-amber-800/60',
+      iconBox:
+        'bg-amber-100 dark:bg-amber-900/60 text-amber-600 dark:text-amber-400',
+      fileBox: 'border-amber-200/60 dark:border-amber-800/60',
+      title: 'Resume uploaded — Pending AI parsing',
+      subtitle: 'Your file is saved. Click Retry AI Parsing to extract your profile details.',
+      Icon: Clock,
+    },
+    processing: {
+      container:
+        'bg-blue-50/60 dark:bg-blue-950/30 border-blue-200/80 dark:border-blue-800/60',
+      iconBox:
+        'bg-blue-100 dark:bg-blue-900/60 text-blue-600 dark:text-blue-400',
+      fileBox: 'border-blue-200/60 dark:border-blue-800/60',
+      title: 'AI parsing in progress',
+      subtitle: ONBOARDING_PROCESSING_SUBTITLE,
+      Icon: Loader2,
+    },
+  };
+
+  const activeCardStyle = statusCardStyles[parsingStatus] || statusCardStyles.pending;
 
   return (
     <div className="min-h-screen bg-[#F6F8FC] dark:bg-[#070D18] text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-300">
       {/* Top Navigation Bar */}
       <header className="h-16 px-4 sm:px-8 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 sticky top-0 z-30 flex items-center justify-between transition-colors">
-        <Link to="/" className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25">
-            <Briefcase className="w-5 h-5" />
-          </div>
-          <span className="font-bold text-base text-slate-900 dark:text-slate-100 tracking-tight">
-            Ai Job Agent
-          </span>
+        <Link to="/" className="flex items-center gap-2.5 group">
+          <BrandLogo
+            size="md"
+            wordmarkClassName="font-bold text-base text-slate-900 dark:text-slate-100 tracking-tight"
+          />
         </Link>
 
         {/* User info and Sign Out button */}
@@ -391,31 +477,37 @@ export const ResumeUploadPage = () => {
             </p>
           </div>
 
-          {/* After upload success card */}
+          {/* Stored resume status card (success, pending, processing, or failed) */}
           {uploadedResume && !isUploading && !isExtracting && (
             <motion.div
               initial={shouldReduceMotion ? { opacity: 1 } : { opacity: 0, scale: 0.98 }}
               animate={{ opacity: 1, scale: 1 }}
-              className="p-5 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/60 space-y-4"
+              className={`p-5 rounded-2xl border space-y-4 ${activeCardStyle.container}`}
             >
               <div className="flex items-start justify-between gap-4">
                 <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-xl bg-emerald-100 dark:bg-emerald-900/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                    <CheckCircle2 className="w-6 h-6" />
+                  <div
+                    className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${activeCardStyle.iconBox}`}
+                  >
+                    <activeCardStyle.Icon
+                      className={`w-6 h-6 ${parsingStatus === 'processing' ? 'animate-spin' : ''}`}
+                    />
                   </div>
                   <div>
                     <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                      Resume details extracted
+                      {activeCardStyle.title}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Ready to review and complete your profile
+                      {activeCardStyle.subtitle}
                     </p>
                   </div>
                 </div>
               </div>
 
               {/* File Info */}
-              <div className="p-3.5 rounded-xl bg-white dark:bg-slate-800 border border-emerald-200/60 dark:border-emerald-800/60 flex items-center justify-between text-xs">
+              <div
+                className={`p-3.5 rounded-xl bg-white dark:bg-slate-800 border flex items-center justify-between text-xs ${activeCardStyle.fileBox}`}
+              >
                 <div className="min-w-0 flex-1 mr-3">
                   <span className="text-[11px] text-slate-400 block font-medium">Filename</span>
                   <span className="font-semibold text-slate-800 dark:text-slate-200 truncate block mt-0.5">
@@ -430,8 +522,20 @@ export const ResumeUploadPage = () => {
                 </div>
               </div>
 
-              {/* Upload different file button */}
-              <div className="pt-1">
+              {/* Card actions: Retry AI Parsing (for failed/pending) and Upload a different resume */}
+              <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+                {canRetry && (
+                  <button
+                    type="button"
+                    disabled={isUploading || isExtracting}
+                    onClick={handleRetryParsing}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs font-semibold shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Retry AI Parsing</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={isUploading || isExtracting}
@@ -575,36 +679,54 @@ export const ResumeUploadPage = () => {
           )}
 
           {/* Actions */}
-          <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-3 border-t border-slate-100 dark:border-slate-800">
-            {selectedFile && !uploadedResume && !isUploading && !isExtracting && (
+          <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800">
+            {uploadedResume && parsingStatus !== 'success' && !isUploading && !isExtracting ? (
               <button
                 type="button"
-                onClick={handleUpload}
-                disabled={isUploading || isExtracting}
-                className="w-full sm:w-auto px-6 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-semibold text-xs sm:text-sm rounded-xl shadow-sm shadow-blue-500/20 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+                onClick={() =>
+                  navigate('/onboarding/profile?manual=1', {
+                    state: { manualProfileEntry: true },
+                  })
+                }
+                className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline-offset-2 hover:underline transition-colors"
               >
-                <UploadCloud className="w-4 h-4" />
-                <span>Upload Resume</span>
+                Fill profile manually
               </button>
+            ) : (
+              <span />
             )}
 
-            {(uploadedResume || isUploading || isExtracting) && (
-              <button
-                type="button"
-                onClick={handleContinue}
-                disabled={isUploading || isExtracting || !uploadedResume}
-                className="w-full sm:w-auto px-6 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-semibold text-xs sm:text-sm rounded-xl shadow-sm shadow-blue-500/20 transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <span>
-                  {isUploading
-                    ? 'Uploading resume...'
-                    : isExtracting
-                    ? 'Analyzing qualifications...'
-                    : 'Continue to Profile'}
-                </span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            )}
+            <div className="flex flex-col sm:flex-row items-center justify-end gap-3 w-full sm:w-auto">
+              {selectedFile && !uploadedResume && !isUploading && !isExtracting && (
+                <button
+                  type="button"
+                  onClick={handleUpload}
+                  disabled={isUploading || isExtracting}
+                  className="w-full sm:w-auto px-6 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-semibold text-xs sm:text-sm rounded-xl shadow-sm shadow-blue-500/20 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <UploadCloud className="w-4 h-4" />
+                  <span>Upload Resume</span>
+                </button>
+              )}
+
+              {(uploadedResume || isUploading || isExtracting) && (
+                <button
+                  type="button"
+                  onClick={handleContinue}
+                  disabled={isUploading || isExtracting || !uploadedResume}
+                  className="w-full sm:w-auto px-6 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-semibold text-xs sm:text-sm rounded-xl shadow-sm shadow-blue-500/20 transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <span>
+                    {isUploading
+                      ? 'Uploading resume...'
+                      : isExtracting
+                      ? 'Analyzing qualifications...'
+                      : 'Continue to Profile'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </main>

@@ -11,51 +11,244 @@ const rawBaseUrl =
 
 export const API_BASE_URL = resolveApiBaseUrl(rawBaseUrl);
 
+const NON_RETRYABLE_AUTH_ERROR_CODES = new Set([
+  'TOKEN_REVOKED',
+  'INVALID_TOKEN',
+  'TOKEN_MISSING',
+  'TOKEN_EMPTY',
+  'AUTH_FAILED',
+]);
+
+const isPublicEndpoint = (url = '') => {
+  const raw = String(url).trim();
+  if (!raw) return false;
+  const withoutHash = raw.split('#')[0];
+  const pathOnly = withoutHash.split('?')[0].replace(/\/+$/, '').toLowerCase();
+  return /(?:^|\/)health$/.test(pathOnly);
+};
+
+const hasAuthorizationHeader = (headers) => {
+  if (!headers) return false;
+  if (typeof headers.get === 'function') {
+    return Boolean(headers.get('Authorization'));
+  }
+  return Boolean(headers.Authorization || headers.authorization);
+};
+
+const setAuthorizationHeader = (config, token) => {
+  if (!config.headers) {
+    config.headers = {};
+  }
+  const value = `Bearer ${token}`;
+  if (typeof config.headers.set === 'function') {
+    config.headers.set('Authorization', value);
+    return;
+  }
+  for (const key of Object.keys(config.headers)) {
+    if (key.toLowerCase() === 'authorization' && key !== 'Authorization') {
+      delete config.headers[key];
+    }
+  }
+  config.headers.Authorization = value;
+};
+
+/**
+ * Standardize Axios errors while distinguishing network/timeout errors from HTTP 500s
+ * and preserving existing { message, status, details } caller compatibility.
+ */
+export const normalizeApiError = (error) => {
+  const isCanceled =
+    axios.isCancel?.(error) ||
+    error?.code === 'ERR_CANCELED' ||
+    error?.name === 'CanceledError';
+
+  if (error?.isAuthTokenError) {
+    return {
+      message: error.message || 'Authentication token could not be retrieved.',
+      status: error.status || 401,
+      details: error.code || 'AUTH_TOKEN_RETRIEVAL_FAILED',
+      code: error.code || 'AUTH_TOKEN_RETRIEVAL_FAILED',
+      isNetworkError: Boolean(error.isNetworkError),
+      isTimeout: false,
+      isAuthTokenError: true,
+      isCanceled: false,
+    };
+  }
+
+  const hasResponse = Boolean(error?.response);
+  const rawMessage = error?.response?.data?.message || error?.message || '';
+  const isTimeout =
+    !hasResponse &&
+    !isCanceled &&
+    (error?.code === 'ECONNABORTED' ||
+      error?.code === 'ETIMEDOUT' ||
+      rawMessage.toLowerCase().includes('timeout'));
+
+  const isNetworkError = Boolean(!hasResponse && !isCanceled);
+
+  const status = hasResponse
+    ? error.response.status
+    : isCanceled
+    ? 499
+    : isTimeout
+    ? 408
+    : 0;
+
+  const details = error?.response?.data?.error || (isNetworkError ? error?.code || 'NETWORK_ERROR' : null);
+
+  return {
+    message:
+      error?.response?.data?.message ||
+      error?.message ||
+      'An unexpected network error occurred',
+    status,
+    details,
+    code: details,
+    isNetworkError,
+    isTimeout,
+    isCanceled,
+  };
+};
+
+/**
+ * Configure request and response auth/error interceptors on an Axios instance.
+ * Exported so unit tests can wire the exact production interceptor pipeline with mocks.
+ */
+export const configureApiInterceptors = (instance, getAuth = () => auth) => {
+  const inFlightRefreshByUid = new Map();
+
+  const refreshFirebaseTokenOnce = (currentUser) => {
+    const uidKey = currentUser?.uid || '__default_uid__';
+    if (inFlightRefreshByUid.has(uidKey)) {
+      return inFlightRefreshByUid.get(uidKey);
+    }
+
+    const refreshPromise = Promise.resolve(currentUser.getIdToken(true)).finally(() => {
+      if (inFlightRefreshByUid.get(uidKey) === refreshPromise) {
+        inFlightRefreshByUid.delete(uidKey);
+      }
+    });
+    inFlightRefreshByUid.set(uidKey, refreshPromise);
+    return refreshPromise;
+  };
+
+  /**
+   * Request Interceptor: Attach Firebase ID token to Authorization header if user is signed in.
+   * Rejects protected requests cleanly if token retrieval fails instead of sending unauthenticated requests.
+   */
+  instance.interceptors.request.use(
+    async (config) => {
+      const currentUser = getAuth?.()?.currentUser;
+      if (!currentUser) {
+        return config;
+      }
+
+      // Preserve freshly forced Authorization header on 401 retry
+      if (config._retryAfterRefresh && hasAuthorizationHeader(config.headers)) {
+        return config;
+      }
+
+      try {
+        const token = await currentUser.getIdToken();
+        if (!token) {
+          if (isPublicEndpoint(config.url)) {
+            return config;
+          }
+          const missingErr = new Error('Authentication token is unavailable. Please sign in again.');
+          missingErr.code = 'TOKEN_MISSING';
+          missingErr.status = 401;
+          missingErr.isAuthTokenError = true;
+          return Promise.reject(missingErr);
+        }
+
+        setAuthorizationHeader(config, token);
+        return config;
+      } catch (err) {
+        console.warn('Failed to attach Firebase auth token to request:', err);
+        if (isPublicEndpoint(config.url)) {
+          return config;
+        }
+        const tokenError = new Error(
+          err?.message || 'Unable to retrieve Firebase authentication token'
+        );
+        tokenError.code = err?.code || 'AUTH_TOKEN_RETRIEVAL_FAILED';
+        tokenError.status = 401;
+        tokenError.isAuthTokenError = true;
+        tokenError.isNetworkError =
+          err?.code === 'auth/network-request-failed' ||
+          String(err?.message || '').toLowerCase().includes('network');
+        return Promise.reject(tokenError);
+      }
+    },
+    (error) => Promise.reject(normalizeApiError(error))
+  );
+
+  /**
+   * Response Interceptor: Retry TOKEN_EXPIRED at most once with forced token refresh,
+   * never retry TOKEN_REVOKED/INVALID_TOKEN, and normalize API errors cleanly.
+   */
+  instance.interceptors.response.use(
+    (response) => response.data,
+    async (error) => {
+      const originalRequest = error?.config;
+      const responseStatus = error?.response?.status;
+      const errorCode = error?.response?.data?.error || null;
+      const currentUser = getAuth?.()?.currentUser;
+
+      const shouldRetryExpiredToken =
+        responseStatus === 401 &&
+        errorCode === 'TOKEN_EXPIRED' &&
+        !NON_RETRYABLE_AUTH_ERROR_CODES.has(errorCode) &&
+        Boolean(originalRequest) &&
+        !originalRequest._retryAfterRefresh &&
+        Boolean(currentUser);
+
+      if (shouldRetryExpiredToken) {
+        originalRequest._retryAfterRefresh = true;
+        try {
+          const freshToken = await refreshFirebaseTokenOnce(currentUser);
+          if (!freshToken) {
+            const missingErr = new Error('Unable to refresh expired authentication token.');
+            missingErr.code = 'TOKEN_REFRESH_FAILED';
+            missingErr.status = 401;
+            missingErr.isAuthTokenError = true;
+            return Promise.reject(normalizeApiError(missingErr));
+          }
+          setAuthorizationHeader(originalRequest, freshToken);
+          return instance(originalRequest);
+        } catch (refreshError) {
+          const tokenRefreshErr = new Error(
+            refreshError?.message || 'Authentication session expired. Please sign in again.'
+          );
+          tokenRefreshErr.code = refreshError?.code || 'TOKEN_REFRESH_FAILED';
+          tokenRefreshErr.status = 401;
+          tokenRefreshErr.isAuthTokenError = true;
+          tokenRefreshErr.isNetworkError =
+            refreshError?.code === 'auth/network-request-failed' ||
+            String(refreshError?.message || '').toLowerCase().includes('network');
+          return Promise.reject(normalizeApiError(tokenRefreshErr));
+        }
+      }
+
+      return Promise.reject(normalizeApiError(error));
+    }
+  );
+
+  return instance;
+};
+
 /**
  * Pre-configured Axios instance for application-wide API communication
  */
 const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: 60000,
   headers: {
     'Content-Type': 'application/json',
   },
 });
 
-/**
- * Request Interceptor: Attach Firebase ID token to Authorization header if user is signed in
- */
-api.interceptors.request.use(
-  async (config) => {
-    try {
-      if (auth?.currentUser) {
-        const token = await auth.currentUser.getIdToken();
-        if (token) {
-          config.headers.Authorization = `Bearer ${token}`;
-        }
-      }
-    } catch (err) {
-      console.warn('Failed to attach Firebase auth token to request:', err);
-    }
-    return config;
-  },
-  (error) => Promise.reject(error)
-);
-
-/**
- * Response Interceptor: Standardize API error formatting
- */
-api.interceptors.response.use(
-  (response) => response.data,
-  (error) => {
-    const customError = {
-      message: error.response?.data?.message || error.message || 'An unexpected network error occurred',
-      status: error.response?.status || 500,
-      details: error.response?.data?.error || null,
-    };
-    return Promise.reject(customError);
-  }
-);
+configureApiInterceptors(api, () => auth);
 
 /**
  * Authentication and User Services
@@ -112,10 +305,91 @@ export const profileService = {
   },
 };
 
-let inFlightRecommendedPromise = null;
-let cachedRecommendations = null;
-let cachedRecommendationsTime = 0;
 const RECOMMENDATIONS_CACHE_TTL_MS = 60000;
+const SAVED_IDS_CACHE_TTL_MS = 10000;
+const TRACKED_IDS_CACHE_TTL_MS = 10000;
+
+const getCurrentAuthUid = () => auth?.currentUser?.uid || null;
+
+/**
+ * Isolated per-UID TTL and in-flight request cache.
+ * Prevents stale responses or cached entries from surviving logout or account switching.
+ */
+const createUserScopedCache = ({ ttlMs, getActiveUid = getCurrentAuthUid }) => {
+  let generation = 0;
+  let cachedValue = null;
+  let cachedTime = 0;
+  let cachedUid = null;
+  let inFlightEntry = null;
+
+  const clear = () => {
+    generation += 1;
+    cachedValue = null;
+    cachedTime = 0;
+    cachedUid = null;
+    inFlightEntry = null;
+  };
+
+  const getOrFetch = (
+    fetcher,
+    { bypassCache = false, trackInFlight = true, reuseInFlightOnBypass = false } = {}
+  ) => {
+    const activeUid = getActiveUid();
+
+    if (cachedValue !== null && cachedUid !== activeUid) {
+      cachedValue = null;
+      cachedTime = 0;
+      cachedUid = null;
+    }
+
+    if (inFlightEntry && inFlightEntry.ownerUid !== activeUid) {
+      inFlightEntry = null;
+    }
+
+    const now = Date.now();
+    if (!bypassCache && cachedValue !== null && cachedUid === activeUid && now - cachedTime < ttlMs) {
+      return Promise.resolve(cachedValue);
+    }
+
+    if ((!bypassCache || reuseInFlightOnBypass) && inFlightEntry && inFlightEntry.ownerUid === activeUid) {
+      return inFlightEntry.promise;
+    }
+
+    const requestGeneration = generation;
+    const requestUid = activeUid;
+
+    const promise = Promise.resolve()
+      .then(() => fetcher())
+      .then((res) => {
+        if (requestGeneration === generation && getActiveUid() === requestUid) {
+          cachedValue = res;
+          cachedTime = Date.now();
+          cachedUid = requestUid;
+        }
+        return res;
+      })
+      .finally(() => {
+        if (inFlightEntry?.promise === promise) {
+          inFlightEntry = null;
+        }
+      });
+
+    if (trackInFlight) {
+      inFlightEntry = {
+        promise,
+        ownerUid: requestUid,
+      };
+    }
+
+    return promise;
+  };
+
+  return { clear, getOrFetch };
+};
+
+const recommendationsCache = createUserScopedCache({ ttlMs: RECOMMENDATIONS_CACHE_TTL_MS });
+const savedJobIdsCache = createUserScopedCache({ ttlMs: SAVED_IDS_CACHE_TTL_MS });
+const trackedJobIdsCache = createUserScopedCache({ ttlMs: TRACKED_IDS_CACHE_TTL_MS });
 
 /**
  * Job Search & Integration Services
@@ -145,52 +419,29 @@ export const jobService = {
    * Clears recommendation in-flight promise and memory cache (e.g. after profile/resume updates)
    */
   clearRecommendationCache: () => {
-    cachedRecommendations = null;
-    cachedRecommendationsTime = 0;
-    inFlightRecommendedPromise = null;
+    recommendationsCache.clear();
   },
 
   /**
    * Retrieve ML-recommended jobs based on current user's profile and resume.
-   * Deduplicates concurrent in-flight requests and provides safe short-lived memory caching.
+   * Deduplicates concurrent in-flight requests and provides user-isolated short-lived memory caching.
    * @param {Object} [params] - Query parameters { topK, locationPreference, minScore }
    * @param {Object} [config] - Axios request configuration (e.g. signal for AbortController, forceRefresh)
    * @returns {Promise<any>}
    */
   getRecommendedJobs: (params = {}, config = {}) => {
-    const isForce = config?.forceRefresh || params?.refresh;
-    const now = Date.now();
-
-    if (!isForce && cachedRecommendations && now - cachedRecommendationsTime < RECOMMENDATIONS_CACHE_TTL_MS) {
-      return Promise.resolve(cachedRecommendations);
-    }
-
-    if (!isForce && inFlightRecommendedPromise) {
-      return inFlightRecommendedPromise;
-    }
-
+    const isForce = Boolean(config?.forceRefresh || params?.refresh);
     const { forceRefresh, ...axiosConfig } = config;
-    const promise = api.get('/jobs/recommended', { params, ...axiosConfig })
-      .then((res) => {
-        cachedRecommendations = res;
-        cachedRecommendationsTime = Date.now();
-        return res;
-      })
-      .finally(() => {
-        inFlightRecommendedPromise = null;
-      });
-
-    if (!isForce) {
-      inFlightRecommendedPromise = promise;
-    }
-    return promise;
+    return recommendationsCache.getOrFetch(
+      () => api.get('/jobs/recommended', { params, ...axiosConfig }),
+      {
+        bypassCache: isForce,
+        trackInFlight: !isForce,
+        reuseInFlightOnBypass: false,
+      }
+    );
   },
 };
-
-let inFlightSavedJobIdsPromise = null;
-let cachedSavedJobIds = null;
-let cachedSavedJobIdsTime = 0;
-const SAVED_IDS_CACHE_TTL_MS = 10000;
 
 /**
  * Saved Jobs Services
@@ -202,30 +453,22 @@ export const savedJobService = {
    */
   getSavedJobs: () => api.get('/saved-jobs'),
 
+  clearSavedJobIdsCache: () => {
+    savedJobIdsCache.clear();
+  },
+
   /**
    * Retrieve array of saved job IDs for fast O(1) membership check.
-   * Deduplicates concurrent in-flight calls and caches briefly to prevent duplicate initial requests.
+   * Deduplicates concurrent in-flight calls and caches briefly per user to prevent duplicate initial requests.
    * @param {boolean} [force=false]
    * @returns {Promise<any>}
    */
-  getSavedJobIds: (force = false) => {
-    const now = Date.now();
-    if (!force && cachedSavedJobIds && now - cachedSavedJobIdsTime < SAVED_IDS_CACHE_TTL_MS) {
-      return Promise.resolve(cachedSavedJobIds);
-    }
-    if (!inFlightSavedJobIdsPromise) {
-      inFlightSavedJobIdsPromise = api.get('/saved-jobs/ids')
-        .then((res) => {
-          cachedSavedJobIds = res;
-          cachedSavedJobIdsTime = Date.now();
-          return res;
-        })
-        .finally(() => {
-          inFlightSavedJobIdsPromise = null;
-        });
-    }
-    return inFlightSavedJobIdsPromise;
-  },
+  getSavedJobIds: (force = false) =>
+    savedJobIdsCache.getOrFetch(() => api.get('/saved-jobs/ids'), {
+      bypassCache: Boolean(force),
+      trackInFlight: true,
+      reuseInFlightOnBypass: true,
+    }),
 
   /**
    * Save / bookmark a job
@@ -234,7 +477,7 @@ export const savedJobService = {
    * @returns {Promise<any>}
    */
   saveJob: (jobId, notes = '') => {
-    cachedSavedJobIds = null;
+    savedJobIdsCache.clear();
     return api.post('/saved-jobs', { jobId, notes });
   },
 
@@ -244,7 +487,7 @@ export const savedJobService = {
    * @returns {Promise<any>}
    */
   unsaveJob: (jobId) => {
-    cachedSavedJobIds = null;
+    savedJobIdsCache.clear();
     return api.delete(`/saved-jobs/${jobId}`);
   },
 
@@ -255,11 +498,6 @@ export const savedJobService = {
    */
   checkJobSaved: (jobId) => api.get(`/saved-jobs/check/${jobId}`),
 };
-
-let inFlightTrackedJobIdsPromise = null;
-let cachedTrackedJobIds = null;
-let cachedTrackedJobIdsTime = 0;
-const TRACKED_IDS_CACHE_TTL_MS = 10000;
 
 /**
  * Application Tracking Services
@@ -278,30 +516,22 @@ export const applicationService = {
    */
   getApplicationStats: () => api.get('/applications/stats'),
 
+  clearTrackedJobIdsCache: () => {
+    trackedJobIdsCache.clear();
+  },
+
   /**
    * Retrieve array of job IDs currently tracked by user for fast O(1) membership checks.
-   * Deduplicates concurrent in-flight calls and caches briefly to prevent duplicate initial requests.
+   * Deduplicates concurrent in-flight calls and caches briefly per user to prevent duplicate initial requests.
    * @param {boolean} [force=false]
    * @returns {Promise<any>}
    */
-  getTrackedJobIds: (force = false) => {
-    const now = Date.now();
-    if (!force && cachedTrackedJobIds && now - cachedTrackedJobIdsTime < TRACKED_IDS_CACHE_TTL_MS) {
-      return Promise.resolve(cachedTrackedJobIds);
-    }
-    if (!inFlightTrackedJobIdsPromise) {
-      inFlightTrackedJobIdsPromise = api.get('/applications/ids')
-        .then((res) => {
-          cachedTrackedJobIds = res;
-          cachedTrackedJobIdsTime = Date.now();
-          return res;
-        })
-        .finally(() => {
-          inFlightTrackedJobIdsPromise = null;
-        });
-    }
-    return inFlightTrackedJobIdsPromise;
-  },
+  getTrackedJobIds: (force = false) =>
+    trackedJobIdsCache.getOrFetch(() => api.get('/applications/ids'), {
+      bypassCache: Boolean(force),
+      trackInFlight: true,
+      reuseInFlightOnBypass: true,
+    }),
 
   /**
    * Retrieve single application by ID
@@ -316,7 +546,7 @@ export const applicationService = {
    * @returns {Promise<any>}
    */
   createApplication: (data) => {
-    cachedTrackedJobIds = null;
+    trackedJobIdsCache.clear();
     return api.post('/applications', data);
   },
 
@@ -327,7 +557,7 @@ export const applicationService = {
    * @returns {Promise<any>}
    */
   updateApplication: (id, data) => {
-    cachedTrackedJobIds = null;
+    trackedJobIdsCache.clear();
     return api.patch(`/applications/${id}`, data);
   },
 
@@ -337,9 +567,18 @@ export const applicationService = {
    * @returns {Promise<any>}
    */
   deleteApplication: (id) => {
-    cachedTrackedJobIds = null;
+    trackedJobIdsCache.clear();
     return api.delete(`/applications/${id}`);
   },
+};
+
+/**
+ * Invalidate all user-specific client API caches on logout or account switch.
+ */
+export const clearUserCaches = () => {
+  jobService.clearRecommendationCache();
+  savedJobService.clearSavedJobIdsCache();
+  applicationService.clearTrackedJobIdsCache();
 };
 
 /**

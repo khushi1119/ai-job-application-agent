@@ -48,8 +48,11 @@ export const createOrUpdateResume = async ({
     const nextVersion = (existingResume.version || 1) + 1;
     logger.info(`Updating existing Resume document for user ${userId} to version ${nextVersion}`);
 
+    const isSameStorageUrl = Boolean(storageUrl && existingResume.storageUrl === storageUrl);
+    const nextPublicId = publicId || (isSameStorageUrl ? existingResume.publicId || '' : '');
+
     // If an older publicId exists and differs, clean up previous file from Cloudinary in background
-    if (existingResume.publicId && existingResume.publicId !== publicId) {
+    if (existingResume.publicId && existingResume.publicId !== nextPublicId) {
       deleteResumeFromCloudinary(existingResume.publicId).catch((err) =>
         logger.warn('Failed to delete old resume from Cloudinary:', err?.message)
       );
@@ -59,7 +62,7 @@ export const createOrUpdateResume = async ({
     existingResume.fileType = fileType;
     existingResume.fileSize = fileSize;
     existingResume.storageUrl = storageUrl;
-    existingResume.publicId = publicId || existingResume.publicId || '';
+    existingResume.publicId = nextPublicId;
     existingResume.version = nextVersion;
     existingResume.parsed = {
       rawText: rawText || '',

@@ -13,14 +13,15 @@ export const getCurrentUser = async (req, res) => {
   try {
     const user = await findOrCreateUserFromFirebase(req.user);
 
-    // Check if user has an uploaded resume
-    const latestResume = await Resume.findOne({ userId: user._id }).sort({ version: -1 });
+    // Fetch latest resume and candidate profile concurrently as lean read-only objects
+    const [latestResume, userProfile] = await Promise.all([
+      Resume.findOne({ userId: user._id }).sort({ version: -1 }).lean(),
+      Profile.findOne({ userId: user._id }).lean(),
+    ]);
+
     const hasResume = Boolean(
       latestResume && (latestResume.storageUrl || latestResume.parsed?.rawText)
     );
-
-    // Check if user has a created profile with meaningful data
-    const userProfile = await Profile.findOne({ userId: user._id });
     const hasProfile = Boolean(userProfile && (userProfile.completionPercentage || 0) >= 15);
 
     // onboardingCompleted is true only after profile has been confirmed/created
@@ -38,7 +39,12 @@ export const getCurrentUser = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getCurrentUser controller:', error);
-    return sendError(res, 'Failed to retrieve or synchronize user profile', 500, error.message);
+    return sendError(
+      res,
+      'Failed to retrieve or synchronize user profile',
+      500,
+      'USER_SYNC_FAILED'
+    );
   }
 };
 

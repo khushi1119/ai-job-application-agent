@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
   Briefcase,
@@ -29,13 +29,45 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { ThemeToggle } from '../../components/common/ThemeToggle.jsx';
+import { BrandLogo } from '../../components/common/BrandLogo.jsx';
 import { profileService, resumeService } from '../../services/api.js';
 import { calculateProfileCompletion, calculateSectionCompletion } from '../../utils/helpers.js';
+import {
+  isManualProfileEntryLocation,
+  loadProfileOrAutoExtract,
+} from '../../utils/resumeHelpers.js';
+
+/**
+ * Determine post-save navigation/error outcome without relying on stale closure mongoUser.
+ */
+export const resolveProfileSaveOutcome = ({
+  wasOnboardingIncomplete,
+  hasSyncUserFn,
+  syncedUser,
+}) => {
+  if (hasSyncUserFn && !syncedUser) {
+    return {
+      action: 'sync_error',
+      message:
+        'Your profile was saved, but we could not verify your updated session. Please click Save or reload to continue.',
+    };
+  }
+
+  if (wasOnboardingIncomplete && (!hasSyncUserFn || syncedUser?.onboardingCompleted)) {
+    return { action: 'navigate_dashboard' };
+  }
+
+  return { action: 'stay' };
+};
 
 export const ProfileSetupPage = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const hasFetchedProfileRef = useRef(false);
+  const saveTimerRef = useRef(null);
   const shouldReduceMotion = useReducedMotion();
   const { currentUser, mongoUser, logout, syncUser } = useAuth();
+  const isManualEntry = isManualProfileEntryLocation(location);
 
   const [activeTab, setActiveTab] = useState('personal');
   const [isLoading, setIsLoading] = useState(true);
@@ -66,10 +98,15 @@ export const ProfileSetupPage = () => {
     setIsLoading(true);
     setSaveError('');
     try {
-      const response = await profileService.getMyProfile();
-      const prof = response?.data?.profile;
+      const loadResult = await loadProfileOrAutoExtract({
+        getMyProfileFn: () => profileService.getMyProfile(),
+        extractResumeFn: () => resumeService.extractResume(),
+        isManualEntry,
+      });
 
-      if (prof) {
+      const prof = loadResult.profile;
+
+      if (loadResult.isFromExistingProfile && prof) {
         setPersonal({
           name: prof.personal?.name || currentUser?.displayName || '',
           email: prof.personal?.email || currentUser?.email || '',
@@ -99,38 +136,31 @@ export const ProfileSetupPage = () => {
         );
         setProjects(Array.isArray(prof.projects) ? prof.projects : []);
         setCertifications(Array.isArray(prof.certifications) ? prof.certifications : []);
+      } else if (loadResult.autoExtracted && prof) {
+        setPersonal({
+          name: prof.personal?.name || currentUser?.displayName || '',
+          email: prof.personal?.email || currentUser?.email || '',
+          phone: prof.personal?.phone || '',
+          location: prof.personal?.location || '',
+          portfolioUrl: prof.personal?.portfolioUrl || '',
+          linkedinUrl: prof.personal?.linkedinUrl || '',
+          githubUrl: prof.personal?.githubUrl || '',
+        });
+        setSummary(prof.summary || '');
+        setSkills(Array.isArray(prof.skills) ? prof.skills : []);
+        setEducation(Array.isArray(prof.education) ? prof.education : []);
+        setExperience(Array.isArray(prof.experience) ? prof.experience : []);
+        setProjects(Array.isArray(prof.projects) ? prof.projects : []);
+        setCertifications(Array.isArray(prof.certifications) ? prof.certifications : []);
       } else {
-        // Attempt extraction fallback from uploaded resume
-        try {
-          const extractResp = await resumeService.extractResume();
-          const extractedProf = extractResp?.data?.profile || extractResp?.data?.extractedData;
-          if (extractedProf) {
-            setPersonal({
-              name: extractedProf.personal?.name || currentUser?.displayName || '',
-              email: extractedProf.personal?.email || currentUser?.email || '',
-              phone: extractedProf.personal?.phone || '',
-              location: extractedProf.personal?.location || '',
-              portfolioUrl: extractedProf.personal?.portfolioUrl || '',
-              linkedinUrl: extractedProf.personal?.linkedinUrl || '',
-              githubUrl: extractedProf.personal?.githubUrl || '',
-            });
-            setSummary(extractedProf.summary || '');
-            setSkills(Array.isArray(extractedProf.skills) ? extractedProf.skills : []);
-            setEducation(Array.isArray(extractedProf.education) ? extractedProf.education : []);
-            setExperience(Array.isArray(extractedProf.experience) ? extractedProf.experience : []);
-            setProjects(Array.isArray(extractedProf.projects) ? extractedProf.projects : []);
-            setCertifications(
-              Array.isArray(extractedProf.certifications) ? extractedProf.certifications : []
-            );
-          }
-        } catch (extractErr) {
-          console.warn('Extraction fallback notice:', extractErr.message);
-          setPersonal((prev) => ({
-            ...prev,
-            name: currentUser?.displayName || '',
-            email: currentUser?.email || '',
-          }));
+        if (loadResult.extractError) {
+          console.warn('Extraction fallback notice:', loadResult.extractError.message);
         }
+        setPersonal((prev) => ({
+          ...prev,
+          name: currentUser?.displayName || '',
+          email: currentUser?.email || '',
+        }));
       }
     } catch (err) {
       console.error('Failed to load profile:', err);
@@ -141,7 +171,15 @@ export const ProfileSetupPage = () => {
   };
 
   useEffect(() => {
+    if (hasFetchedProfileRef.current) return;
+    hasFetchedProfileRef.current = true;
     fetchProfile();
+
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+      }
+    };
   }, []);
 
   // Section and overall completeness calculations
@@ -327,20 +365,34 @@ export const ProfileSetupPage = () => {
         certifications,
       };
 
+      const wasOnboardingIncomplete = !mongoUser?.onboardingCompleted;
+
       await profileService.updateProfile(payload);
       setSaveSuccess(true);
 
-      if (syncUser) {
-        await syncUser();
+      const syncedUser = syncUser ? await syncUser() : null;
+      const saveOutcome = resolveProfileSaveOutcome({
+        wasOnboardingIncomplete,
+        hasSyncUserFn: Boolean(syncUser),
+        syncedUser,
+      });
+
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
       }
 
-      // If user came through onboarding, navigate forward to dashboard
-      if (!mongoUser?.onboardingCompleted) {
-        setTimeout(() => {
+      if (saveOutcome.action === 'sync_error') {
+        setSaveError(saveOutcome.message);
+        return;
+      }
+
+      // If user came through onboarding and synced user confirms completion, navigate forward to dashboard
+      if (saveOutcome.action === 'navigate_dashboard') {
+        saveTimerRef.current = setTimeout(() => {
           navigate('/dashboard', { replace: true });
         }, 800);
       } else {
-        setTimeout(() => {
+        saveTimerRef.current = setTimeout(() => {
           setSaveSuccess(false);
         }, 3500);
       }
@@ -378,13 +430,11 @@ export const ProfileSetupPage = () => {
       {/* Top Header */}
       <header className="h-16 px-4 sm:px-8 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 sticky top-0 z-30 flex items-center justify-between transition-colors">
         <div className="flex items-center gap-3">
-          <Link to="/dashboard" className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25">
-              <Briefcase className="w-5 h-5" />
-            </div>
-            <span className="font-bold text-base text-slate-900 dark:text-slate-100 tracking-tight">
-              Ai Job Agent
-            </span>
+          <Link to="/dashboard" className="flex items-center gap-2.5 group">
+            <BrandLogo
+              size="md"
+              wordmarkClassName="font-bold text-base text-slate-900 dark:text-slate-100 tracking-tight"
+            />
           </Link>
 
           <span className="hidden sm:inline-block text-xs font-semibold text-slate-400 dark:text-slate-600">/</span>
