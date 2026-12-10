@@ -9,6 +9,7 @@ import {
 } from '../services/applicationService.js';
 import { findOrCreateUserFromFirebase } from '../services/userService.js';
 import { sendSuccess, sendError } from '../utils/apiResponse.js';
+import { buildSafeControllerError } from '../middleware/errorHandler.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -28,13 +29,11 @@ export const createApplicationHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in createApplicationHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to track application',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to track application',
+      defaultCode: 'APPLICATION_CREATE_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -55,13 +54,11 @@ export const getApplicationsHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getApplicationsHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to retrieve applications',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve applications',
+      defaultCode: 'APPLICATIONS_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -82,13 +79,11 @@ export const getApplicationStatsHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getApplicationStatsHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to retrieve application statistics',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve application statistics',
+      defaultCode: 'APPLICATION_STATS_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -109,13 +104,11 @@ export const getTrackedJobIdsHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getTrackedJobIdsHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to retrieve tracked job IDs',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve tracked job IDs',
+      defaultCode: 'TRACKED_IDS_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -136,13 +129,11 @@ export const getApplicationByIdHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error(`Error in getApplicationByIdHandler for id ${req.params?.id}:`, error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to retrieve application',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve application',
+      defaultCode: 'APPLICATION_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -163,13 +154,11 @@ export const updateApplicationHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error(`Error in updateApplicationHandler for id ${req.params?.id}:`, error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to update application',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to update application',
+      defaultCode: 'APPLICATION_UPDATE_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -190,13 +179,11 @@ export const deleteApplicationHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error(`Error in deleteApplicationHandler for id ${req.params?.id}:`, error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to delete application',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to delete application',
+      defaultCode: 'APPLICATION_DELETE_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 

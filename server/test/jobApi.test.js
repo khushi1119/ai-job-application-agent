@@ -5,8 +5,12 @@ import {
   escapeRegex,
   searchJobs,
   getJobById,
+  scanAndClassifyJobs,
   MAX_PAGE_LIMIT,
   DEFAULT_PAGE_LIMIT,
+  JOB_SCAN_BATCH_SIZE,
+  SEARCH_JOBS_PROJECTION,
+  RANKING_JOBS_PROJECTION,
 } from '../src/services/jobService.js';
 import { getJobs, getJob } from '../src/controllers/jobController.js';
 import { requireAuth } from '../src/middleware/authMiddleware.js';
@@ -458,6 +462,423 @@ describe('Job Service & API Backend Tests', () => {
       assert.equal(responseStatusCode, 401);
       assert.equal(responsePayload.success, false);
       assert.equal(responsePayload.error, 'TOKEN_MISSING');
+    });
+  });
+
+  describe('jobService >100-job Pagination, Boundaries & Sorting (H3)', () => {
+    const createMockDataset = (count = 250) => {
+      const items = [];
+      const baseTime = new Date('2026-10-01T00:00:00.000Z').getTime();
+      for (let i = 0; i < count; i += 1) {
+        // Distribute entry, mid, and senior roles across all 250 items (including after index 100)
+        const mod = i % 3;
+        const title =
+          mod === 0
+            ? `Software Engineer Intern #${i}`
+            : mod === 1
+              ? `Backend Software Engineer #${i}`
+              : `Senior Staff Engineer #${i}`;
+        const location = i % 2 === 0 ? 'Bengaluru, India' : 'Remote';
+        items.push({
+          _id: new mongoose.Types.ObjectId(),
+          title,
+          company: `Company ${i}`,
+          location,
+          description: 'Full description payload for job listing.',
+          requirements: ['Node.js', 'React'],
+          salaryRange: { min: 100000, max: 150000, currency: 'USD' },
+          sourceUrl: `https://example.com/job/${i}`,
+          platform: 'greenhouse',
+          status: 'discovered',
+          isClosed: false,
+          createdAt: new Date(baseTime + i * 60000), // Higher i = newer
+        });
+      }
+      return items;
+    };
+
+    const installDatasetMocks = (dataset, { onBeforeBatch } = {}) => {
+      const recordedCalls = [];
+      const origFind = Job.find;
+      const origCount = Job.countDocuments;
+
+      Job.countDocuments = async () => dataset.length;
+
+      const extractCursorClause = (query) => {
+        if (!query || !Array.isArray(query.$and)) return null;
+        return query.$and.find(
+          (part) =>
+            part &&
+            Array.isArray(part.$or) &&
+            part.$or.length === 2 &&
+            part.$or[0]?.createdAt?.$lt !== undefined
+        );
+      };
+
+      Job.find = (query = {}) => {
+        const callRecord = {
+          query,
+          projection: null,
+          sortSpec: null,
+          skip: 0,
+          limit: dataset.length,
+        };
+        recordedCalls.push(callRecord);
+
+        const chain = {
+          select(proj) {
+            callRecord.projection = proj;
+            return chain;
+          },
+          sort(spec) {
+            callRecord.sortSpec = spec;
+            return chain;
+          },
+          skip(s) {
+            callRecord.skip = s;
+            return chain;
+          },
+          limit(l) {
+            callRecord.limit = l;
+            return chain;
+          },
+          async lean() {
+            if (typeof onBeforeBatch === 'function') {
+              await onBeforeBatch(callRecord, dataset);
+            }
+
+            let docs = [...dataset].sort((a, b) => {
+              const dateDiff = new Date(b.createdAt) - new Date(a.createdAt);
+              if (dateDiff !== 0) return dateDiff;
+              const strA = String(a._id);
+              const strB = String(b._id);
+              return strB === strA ? 0 : strB > strA ? 1 : -1;
+            });
+
+            if (query?._id?.$in) {
+              const allowed = new Set(query._id.$in.map(String));
+              docs = docs.filter((d) => allowed.has(String(d._id)));
+            }
+
+            const cursorClause = extractCursorClause(query);
+            if (cursorClause) {
+              const ltDate = new Date(cursorClause.$or[0].createdAt.$lt).getTime();
+              const eqDate = new Date(cursorClause.$or[1].createdAt).getTime();
+              const ltIdStr = String(cursorClause.$or[1]._id.$lt);
+              docs = docs.filter((d) => {
+                const dTime = new Date(d.createdAt).getTime();
+                if (dTime < ltDate) return true;
+                if (dTime === eqDate && String(d._id) < ltIdStr) return true;
+                return false;
+              });
+            }
+
+            return docs.slice(callRecord.skip, callRecord.skip + callRecord.limit);
+          },
+        };
+        return chain;
+      };
+
+      return {
+        recordedCalls,
+        restore: () => {
+          Job.find = origFind;
+          Job.countDocuments = origCount;
+        },
+      };
+    };
+
+    test('paginates accurately beyond 100 jobs with fresher prioritization and two-pass hydration', async () => {
+      const dataset = createMockDataset(250);
+      const mockHandle = installDatasetMocks(dataset);
+
+      try {
+        // Page 11 (items 101..110) previously returned [] because of 100-item window cap
+        const page11 = await searchJobs({
+          prioritizeFresher: true,
+          page: 11,
+          limit: 10,
+        });
+
+        assert.equal(page11.jobs.length, 10, 'Page 11 must return 10 jobs rather than empty []');
+        assert.equal(page11.pagination.total, 250);
+        assert.equal(page11.pagination.totalPages, 25);
+        assert.equal(page11.pagination.hasMore, true);
+        assert.equal(page11.pagination.page, 11);
+
+        // Verify batched lightweight ranking scan + single-page full hydration
+        assert.equal(mockHandle.recordedCalls[0].projection, RANKING_JOBS_PROJECTION);
+        assert.equal(mockHandle.recordedCalls[1].projection, RANKING_JOBS_PROJECTION);
+        const hydrateCall = mockHandle.recordedCalls[mockHandle.recordedCalls.length - 1];
+        assert.equal(hydrateCall.projection, SEARCH_JOBS_PROJECTION);
+        assert.equal(hydrateCall.query._id.$in.length, 10);
+
+        // Page 1 ranks entry-level roles ahead of mid/senior across all 250 items
+        const page1 = await searchJobs({ prioritizeFresher: true, page: 1, limit: 10 });
+        assert.equal(page1.jobs.length, 10);
+        assert.ok(page1.jobs.every((j) => j.seniorityTier === 1));
+        assert.ok(
+          new Date(page1.jobs[0].createdAt) >= new Date(page1.jobs[1].createdAt),
+          'Newest entry-level roles appear first'
+        );
+
+        // Exact final page boundary (page 25 of 25) and out-of-range page (page 26)
+        const page25 = await searchJobs({ prioritizeFresher: true, page: 25, limit: 10 });
+        assert.equal(page25.jobs.length, 10);
+        assert.equal(page25.pagination.hasMore, false);
+        assert.ok(page25.jobs.every((j) => j.seniorityTier === 3));
+
+        const page26 = await searchJobs({ prioritizeFresher: true, page: 26, limit: 10 });
+        assert.deepEqual(page26.jobs, []);
+        assert.equal(page26.pagination.total, 250);
+        assert.equal(page26.pagination.hasMore, false);
+      } finally {
+        mockHandle.restore();
+      }
+    });
+
+    test('computes accurate total, totalPages, and sorting for experienceLevel filters across >100 jobs', async () => {
+      const dataset = createMockDataset(240); // Exactly 80 entry, 80 mid, 80 senior
+      const mockHandle = installDatasetMocks(dataset);
+
+      try {
+        // 80 matching entry-level jobs spread across all 240 rows -> 8 pages of 10
+        const page8 = await searchJobs({
+          experienceLevel: 'entry',
+          prioritizeFresher: false,
+          page: 8,
+          limit: 10,
+        });
+
+        assert.equal(page8.pagination.total, 80);
+        assert.equal(page8.pagination.totalPages, 8);
+        assert.equal(page8.pagination.hasMore, false);
+        assert.equal(page8.jobs.length, 10);
+        assert.ok(page8.jobs.every((j) => j.seniorityTier === 1));
+
+        // Verify createdAt descending order is preserved when prioritizeFresher is false
+        const page1 = await searchJobs({
+          experienceLevel: 'mid',
+          prioritizeFresher: false,
+          page: 1,
+          limit: 10,
+        });
+        assert.equal(page1.pagination.total, 80);
+        assert.ok(page1.jobs.every((j) => j.seniorityTier === 2));
+        for (let i = 1; i < page1.jobs.length; i += 1) {
+          assert.ok(
+            new Date(page1.jobs[i - 1].createdAt) >= new Date(page1.jobs[i].createdAt),
+            'Must preserve createdAt descending order'
+          );
+        }
+      } finally {
+        mockHandle.restore();
+      }
+    });
+
+    test('handles zero-result searches cleanly for both empty DB and zero-match filters', async () => {
+      const emptyHandle = installDatasetMocks([]);
+      try {
+        const resEmpty = await searchJobs({
+          prioritizeFresher: true,
+          experienceLevel: 'entry',
+          page: 1,
+          limit: 10,
+        });
+        assert.deepEqual(resEmpty.jobs, []);
+        assert.deepEqual(resEmpty.pagination, {
+          total: 0,
+          page: 1,
+          limit: 10,
+          totalPages: 0,
+          hasMore: false,
+        });
+        assert.equal(emptyHandle.recordedCalls.length, 0, 'Must skip find scan when count is 0');
+      } finally {
+        emptyHandle.restore();
+      }
+
+      // Non-empty DB where experienceLevel filter matches 0 docs
+      const midOnly = createMockDataset(120).filter((_, idx) => idx % 3 === 1);
+      const zeroMatchHandle = installDatasetMocks(midOnly);
+      try {
+        const resNoMatch = await searchJobs({
+          experienceLevel: 'senior',
+          prioritizeFresher: true,
+          page: 1,
+          limit: 10,
+        });
+        assert.deepEqual(resNoMatch.jobs, []);
+        assert.deepEqual(resNoMatch.pagination, {
+          total: 0,
+          page: 1,
+          limit: 10,
+          totalPages: 0,
+          hasMore: false,
+        });
+      } finally {
+        zeroMatchHandle.restore();
+      }
+    });
+
+    test('maintains deterministic _id ordering for equal createdAt and equal priorities across batch boundaries', async () => {
+      const sharedTimestamp = new Date('2026-10-15T12:00:00.000Z');
+      // 210 identical-priority, identical-createdAt jobs spanning the 200-item batch boundary
+      const dataset = [];
+      for (let i = 0; i < 210; i += 1) {
+        const hexSuffix = i.toString(16).padStart(4, '0');
+        dataset.push({
+          _id: new mongoose.Types.ObjectId(`507f1f77bcf86cd79943${hexSuffix}`),
+          title: `Software Engineer Intern #${i}`,
+          company: `TieCorp ${i}`,
+          location: 'Bengaluru, India',
+          description: 'Entry role',
+          createdAt: sharedTimestamp,
+        });
+      }
+
+      const mockHandle = installDatasetMocks(dataset);
+      try {
+        // Boundary page straddling items 195..205 across Batch 1 (200) and Batch 2 (10)
+        const boundaryPage = await searchJobs({
+          prioritizeFresher: true,
+          page: 20,
+          limit: 10,
+        });
+
+        assert.equal(boundaryPage.jobs.length, 10);
+        assert.equal(boundaryPage.pagination.total, 210);
+        assert.deepEqual(mockHandle.recordedCalls[0].sortSpec, { createdAt: -1, _id: -1 });
+        assert.deepEqual(mockHandle.recordedCalls[1].sortSpec, { createdAt: -1, _id: -1 });
+        // Cursor scan uses skip(0) for Batch 2 rather than offset skip(200)
+        assert.equal(mockHandle.recordedCalls[1].skip, 0);
+
+        const ids = boundaryPage.jobs.map((j) => String(j._id));
+        for (let i = 1; i < ids.length; i += 1) {
+          assert.ok(ids[i - 1] > ids[i], 'Must sort descending by _id when priority & createdAt tie');
+        }
+      } finally {
+        mockHandle.restore();
+      }
+    });
+
+    test('concurrent insertion between cursor batches does not duplicate or skip boundary jobs', async () => {
+      const dataset = createMockDataset(230);
+      let injected = false;
+
+      const mockHandle = installDatasetMocks(dataset, {
+        onBeforeBatch: async (callRecord) => {
+          // Right before Batch 2 runs, insert 5 brand-new jobs at the newest end
+          if (!injected && callRecord.projection === RANKING_JOBS_PROJECTION && mockHandle.recordedCalls.length === 2) {
+            injected = true;
+            const newestTime = new Date('2026-12-01T00:00:00.000Z').getTime();
+            for (let k = 0; k < 5; k += 1) {
+              dataset.push({
+                _id: new mongoose.Types.ObjectId(),
+                title: `Concurrent New Intern #${k}`,
+                company: 'LiveSync Inc',
+                location: 'Remote',
+                description: 'Freshly synced',
+                createdAt: new Date(newestTime + k * 60000),
+                isClosed: false,
+                status: 'discovered',
+              });
+            }
+          }
+        },
+      });
+
+      try {
+        const seenAllIds = new Set();
+        // Inspect evaluated order via scanAndClassifyJobs directly across all batches
+        const evaluated = await scanAndClassifyJobs({
+          query: { status: { $ne: 'archived' }, isClosed: { $ne: true } },
+          projection: RANKING_JOBS_PROJECTION,
+          experienceLevel: 'all',
+          retainFullDoc: false,
+        });
+
+        assert.equal(injected, true);
+        assert.equal(evaluated.length, 230, 'Existing 230 jobs must all be scanned once without cursor shift');
+        for (const item of evaluated) {
+          const key = String(item._id);
+          assert.equal(seenAllIds.has(key), false, 'Must not contain duplicate IDs');
+          seenAllIds.add(key);
+        }
+      } finally {
+        mockHandle.restore();
+      }
+    });
+
+    test('deduplicates repeated IDs across batches and releases descriptions during chunked classification', async () => {
+      const sharedDupId = new mongoose.Types.ObjectId('507f1f77bcf86cd79943ffff');
+      const dataset = createMockDataset(JOB_SCAN_BATCH_SIZE + 5);
+      // Force batch mock to repeat sharedDupId in Batch 2
+      const origFind = Job.find;
+      let batchCalls = 0;
+
+      Job.find = () => {
+        batchCalls += 1;
+        const currentCall = batchCalls;
+        return {
+          select: () => ({
+            sort: () => ({
+              skip: () => ({
+                limit: () => ({
+                  lean: async () => {
+                    if (currentCall === 1) {
+                      return [
+                        {
+                          _id: sharedDupId,
+                          title: 'Software Engineer Intern Dup',
+                          location: 'Remote',
+                          description: 'A'.repeat(2000),
+                          createdAt: new Date('2026-10-10'),
+                        },
+                        ...dataset.slice(0, JOB_SCAN_BATCH_SIZE - 1),
+                      ];
+                    }
+                    // Batch 2 repeats sharedDupId alongside 2 unseen docs
+                    return [
+                      {
+                        _id: sharedDupId,
+                        title: 'Software Engineer Intern Dup',
+                        location: 'Remote',
+                        description: 'A'.repeat(2000),
+                        createdAt: new Date('2026-10-10'),
+                      },
+                      dataset[JOB_SCAN_BATCH_SIZE],
+                      dataset[JOB_SCAN_BATCH_SIZE + 1],
+                    ];
+                  },
+                }),
+              }),
+            }),
+          }),
+        };
+      };
+
+      try {
+        const evaluated = await scanAndClassifyJobs({
+          query: {},
+          projection: RANKING_JOBS_PROJECTION,
+          experienceLevel: 'all',
+          retainFullDoc: false,
+        });
+
+        // 200 in batch 1 + 2 unseen in batch 2 = 202 unique jobs
+        assert.equal(evaluated.length, JOB_SCAN_BATCH_SIZE + 2);
+        const dupOccurrences = evaluated.filter((e) => String(e._id) === String(sharedDupId)).length;
+        assert.equal(dupOccurrences, 1, 'Duplicate ID must be classified once only');
+
+        // Verify chunked classification dropped fullDoc & descriptions immediately
+        for (const item of evaluated) {
+          assert.equal(item.fullDoc, null);
+          assert.equal(Object.prototype.hasOwnProperty.call(item, 'description'), false);
+        }
+      } finally {
+        Job.find = origFind;
+      }
     });
   });
 });

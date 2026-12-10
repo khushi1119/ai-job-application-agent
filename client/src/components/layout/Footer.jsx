@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { Briefcase } from 'lucide-react';
+import { BrandLogo } from '../common/BrandLogo.jsx';
 
 export const Footer = () => {
   const location = useLocation();
@@ -25,12 +25,10 @@ export const Footer = () => {
           {/* Brand Column */}
           <div className="md:col-span-2 space-y-3">
             <Link to="/" className="flex items-center gap-3 group focus:outline-none">
-              <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25 group-hover:scale-105 transition-transform shrink-0">
-                <Briefcase className="w-5 h-5" />
-              </div>
-              <span className="font-bold text-lg text-white tracking-tight">
-                Ai Job Agent
-              </span>
+              <BrandLogo
+                size="md"
+                wordmarkClassName="font-bold text-lg text-white tracking-tight"
+              />
             </Link>
 
             <p className="text-xs sm:text-sm text-slate-400 leading-relaxed max-w-sm">
@@ -98,7 +96,7 @@ export const Footer = () => {
         {/* Bottom bar */}
         <div className="pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
           <div>
-            <span>&copy; {new Date().getFullYear()} Ai Job Agent. All rights reserved.</span>
+            <span>&copy; {new Date().getFullYear()} SkillSync AI. All rights reserved.</span>
           </div>
 
           <div className="flex items-center gap-4">

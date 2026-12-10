@@ -7,6 +7,7 @@ import {
 } from '../services/savedJobService.js';
 import { findOrCreateUserFromFirebase } from '../services/userService.js';
 import { sendSuccess, sendError } from '../utils/apiResponse.js';
+import { buildSafeControllerError } from '../middleware/errorHandler.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -32,13 +33,11 @@ export const saveJobHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in saveJobHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to save job',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to save job',
+      defaultCode: 'SAVE_JOB_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -65,13 +64,11 @@ export const unsaveJobHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error(`Error in unsaveJobHandler for jobId ${req.params?.jobId}:`, error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to remove saved job',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to remove saved job',
+      defaultCode: 'UNSAVE_JOB_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -92,13 +89,11 @@ export const getSavedJobsHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getSavedJobsHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to retrieve saved jobs',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve saved jobs',
+      defaultCode: 'SAVED_JOBS_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -119,13 +114,11 @@ export const getSavedJobIdsHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getSavedJobIdsHandler:', error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to retrieve saved job IDs',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve saved job IDs',
+      defaultCode: 'SAVED_JOB_IDS_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -148,13 +141,11 @@ export const checkJobSavedHandler = async (req, res) => {
     );
   } catch (error) {
     logger.error(`Error in checkJobSavedHandler for jobId ${req.params?.jobId}:`, error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to check saved job status',
-      statusCode,
-      error.code || error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to check saved job status',
+      defaultCode: 'SAVED_JOB_CHECK_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 

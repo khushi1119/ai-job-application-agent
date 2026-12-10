@@ -16,10 +16,21 @@ import { createOrUpdateProfile } from '../services/profileService.js';
 import { findOrCreateUserFromFirebase } from '../services/userService.js';
 import Resume from '../models/Resume.js';
 import { sendSuccess, sendError } from '../utils/apiResponse.js';
+import { buildSafeControllerError } from '../middleware/errorHandler.js';
 import { logger } from '../utils/logger.js';
 
 // Map of active user ID -> in-flight extraction promise to prevent duplicate concurrent Gemini requests
 const inFlightExtractions = new Map();
+
+const createVersionConflictError = () => {
+  const conflictErr = new Error(
+    'A newer resume was uploaded while extraction was in progress. Please parse the latest resume.'
+  );
+  conflictErr.statusCode = 409;
+  conflictErr.code = 'RESUME_VERSION_CONFLICT';
+  conflictErr.skipFailedStatusUpdate = true;
+  return conflictErr;
+};
 
 /**
  * Controller to upload a resume file directly to Cloudinary and persist metadata in MongoDB.
@@ -91,12 +102,11 @@ export const uploadResume = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in uploadResume controller:', error);
-    return sendError(
-      res,
-      error.message || 'Failed to upload and store resume',
-      500,
-      'RESUME_UPLOAD_FAILED'
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to upload and store resume',
+      defaultCode: 'RESUME_UPLOAD_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -124,75 +134,109 @@ export const extractResumeData = async (req, res) => {
 
     const extractionPromise = (async () => {
       const extractStart = Date.now();
+      let resume = null;
+      let expectedVersion = null;
 
-      // 1. Locate the user's latest Resume document
-      const resume = await Resume.findOne({ userId: user._id }).sort({ version: -1 });
-      if (!resume) {
-        const err = new Error('No resume found for this user. Please upload a resume first.');
-        err.statusCode = 404;
-        err.code = 'RESUME_NOT_FOUND';
-        throw err;
-      }
-
-      let rawText = (resume.parsed?.rawText || '').trim();
-
-      // 2. If rawText is not yet cached in MongoDB, download and extract
-      if (!rawText) {
-        if (!resume.storageUrl && !resume.publicId) {
-          const err = new Error('Resume file storage information is missing. Please re-upload your resume.');
-          err.statusCode = 400;
-          err.code = 'STORAGE_URL_MISSING';
+      try {
+        // 1. Locate the user's latest Resume document
+        resume = await Resume.findOne({ userId: user._id }).sort({ version: -1 });
+        if (!resume) {
+          const err = new Error('No resume found for this user. Please upload a resume first.');
+          err.statusCode = 404;
+          err.code = 'RESUME_NOT_FOUND';
           throw err;
         }
 
-        logger.info(`Fetching resume document (${resume.publicId || resume.storageUrl})...`);
-        const fileBuffer = await downloadResumeFromCloudinary(resume.publicId, resume.storageUrl);
-        rawText = await extractResumeText(fileBuffer, resume.fileName || resume.fileType);
-      }
+        expectedVersion = resume.version ?? 1;
+        let rawText = (resume.parsed?.rawText || '').trim();
+        const hasCachedRawText = Boolean(rawText);
 
-      if (!rawText || !rawText.trim()) {
-        const err = new Error(
-          'Could not extract readable text from the resume document. The file may be image-only or empty.'
+        // 2. If rawText is not yet cached in MongoDB, download and extract
+        if (!rawText) {
+          if (!resume.storageUrl && !resume.publicId) {
+            const err = new Error('Resume file storage information is missing. Please re-upload your resume.');
+            err.statusCode = 400;
+            err.code = 'STORAGE_URL_MISSING';
+            throw err;
+          }
+
+          logger.info(`Fetching resume document (${resume.publicId || resume.storageUrl})...`);
+          const fileBuffer = await downloadResumeFromCloudinary(resume.publicId, resume.storageUrl);
+          rawText = await extractResumeText(fileBuffer, resume.fileName || resume.fileType);
+        }
+
+        if (!rawText || !rawText.trim()) {
+          const err = new Error(
+            'Could not extract readable text from the resume document. The file may be image-only or empty.'
+          );
+          err.statusCode = 422;
+          err.code = 'EXTRACTION_EMPTY';
+          throw err;
+        }
+
+        // Mark parsingStatus as processing and preserve freshly extracted rawText before calling Gemini
+        const processingUpdate = {
+          'parsed.parsingStatus': 'processing',
+          ...(!hasCachedRawText ? { 'parsed.rawText': rawText } : {}),
+        };
+
+        const processingResult = await Resume.updateOne(
+          { _id: resume._id, version: expectedVersion },
+          { $set: processingUpdate }
         );
-        err.statusCode = 422;
-        err.code = 'EXTRACTION_EMPTY';
-        throw err;
+
+        if (!processingResult || processingResult.matchedCount === 0) {
+          throw createVersionConflictError();
+        }
+
+        // 3. Send extracted text to Gemini AI for structured resume parsing
+        logger.info(`Sending extracted text (${rawText.length} chars) to Gemini AI for user ${user._id}...`);
+        const extractedData = await parseResumeWithGemini(rawText);
+
+        // 4. Atomically save parsed data only if resume version has not changed concurrently
+        const parsedPayload = {
+          rawText,
+          extractedData,
+          parsingStatus: 'success',
+        };
+
+        const savedResume = await Resume.findOneAndUpdate(
+          { _id: resume._id, version: expectedVersion },
+          { $set: { parsed: parsedPayload } },
+          { new: true }
+        );
+
+        if (!savedResume) {
+          throw createVersionConflictError();
+        }
+
+        // 5. Sync candidate Profile only after version-checked resume persistence succeeds
+        const profile = await createOrUpdateProfile(user._id, extractedData, false);
+
+        const extractDurationMs = Date.now() - extractStart;
+        logger.info(
+          `Resume extraction and profile synchronization completed in ${extractDurationMs}ms for user ${user._id}`
+        );
+
+        return {
+          resume: savedResume,
+          profile,
+          extractedData,
+          extractDurationMs,
+        };
+      } catch (innerError) {
+        if (resume && !innerError.skipFailedStatusUpdate) {
+          try {
+            await Resume.findOneAndUpdate(
+              { _id: resume._id, version: expectedVersion },
+              { $set: { 'parsed.parsingStatus': 'failed' } }
+            );
+          } catch (statusErr) {
+            // Ignore status update failure
+          }
+        }
+        throw innerError;
       }
-
-      // Mark parsingStatus as processing non-blockingly without delaying Gemini execution
-      Resume.updateOne(
-        { _id: resume._id },
-        { $set: { 'parsed.parsingStatus': 'processing' } }
-      ).catch((statusErr) => logger.warn('Non-blocking status update failed:', statusErr.message));
-
-      // 3. Send extracted text to Gemini AI for structured resume parsing
-      logger.info(`Sending extracted text (${rawText.length} chars) to Gemini AI for user ${user._id}...`);
-      const extractedData = await parseResumeWithGemini(rawText);
-
-      // 4. Update Resume record in memory
-      resume.parsed = {
-        rawText,
-        extractedData,
-        parsingStatus: 'success',
-      };
-
-      // 5. Concurrently save parsed Resume document and create/update candidate Profile
-      const [savedResume, profile] = await Promise.all([
-        resume.save(),
-        createOrUpdateProfile(user._id, extractedData, false),
-      ]);
-
-      const extractDurationMs = Date.now() - extractStart;
-      logger.info(
-        `Resume extraction and profile synchronization completed in ${extractDurationMs}ms for user ${user._id}`
-      );
-
-      return {
-        resume: savedResume,
-        profile,
-        extractedData,
-        extractDurationMs,
-      };
     })();
 
     inFlightExtractions.set(userIdStr, extractionPromise);
@@ -211,25 +255,18 @@ export const extractResumeData = async (req, res) => {
   } catch (error) {
     logger.error('Error during resume extraction & Gemini parsing:', error);
 
-    try {
-      if (req.user) {
-        const user = await findOrCreateUserFromFirebase(req.user);
-        await Resume.findOneAndUpdate(
-          { userId: user._id },
-          { 'parsed.parsingStatus': 'failed' },
-          { sort: { version: -1 } }
-        );
-      }
-    } catch (statusErr) {
-      // Ignore status update failure
-    }
+    const statusCode = error.statusCode || 500;
+    const errorCode =
+      error.code || (statusCode === 503 ? 'AI_SERVICE_UNAVAILABLE' : 'EXTRACTION_FAILED');
+    const safeMessage =
+      statusCode === 503
+        ? error.message ||
+          'AI resume parsing service is temporarily unavailable. Your resume has been saved—please try again shortly.'
+        : statusCode < 500 && error.statusCode
+          ? error.message
+          : 'Failed to extract and parse resume data. Please try again.';
 
-    return sendError(
-      res,
-      error.message || 'Failed to extract and parse resume data',
-      error.statusCode || 500,
-      error.code || 'EXTRACTION_FAILED'
-    );
+    return sendError(res, safeMessage, statusCode, errorCode);
   }
 };
 
@@ -256,8 +293,34 @@ export const saveResume = async (req, res) => {
       );
     }
 
+    if (publicId !== undefined && publicId !== null && typeof publicId !== 'string') {
+      return sendError(
+        res,
+        'Invalid Cloudinary publicId format.',
+        400,
+        'INVALID_PUBLIC_ID'
+      );
+    }
+
+    const normalizedPublicId = typeof publicId === 'string' ? publicId.trim() : '';
+
     // Resolve or sync MongoDB user record
     const user = await findOrCreateUserFromFirebase(req.user);
+
+    const expectedPrefix = `resumes/${user._id}/`;
+    if (
+      normalizedPublicId &&
+      (!normalizedPublicId.startsWith(expectedPrefix) ||
+        normalizedPublicId.includes('..') ||
+        normalizedPublicId.length <= expectedPrefix.length)
+    ) {
+      return sendError(
+        res,
+        'Forbidden: You are not authorized to reference a Cloudinary asset belonging to another user.',
+        403,
+        'FORBIDDEN_PUBLIC_ID'
+      );
+    }
 
     const resume = await createOrUpdateResume({
       userId: user._id,
@@ -265,7 +328,7 @@ export const saveResume = async (req, res) => {
       fileType: fileType || 'application/pdf',
       fileSize: Number(fileSize) || 0,
       storageUrl: storageUrl || '',
-      publicId: publicId || '',
+      publicId: normalizedPublicId,
     });
 
     return sendSuccess(
@@ -276,7 +339,11 @@ export const saveResume = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in saveResume controller:', error);
-    return sendError(res, 'Failed to save resume metadata', 500, error.message);
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to save resume metadata',
+      defaultCode: 'RESUME_SAVE_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -315,7 +382,11 @@ export const getMyResume = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getMyResume controller:', error);
-    return sendError(res, 'Failed to retrieve resume document', 500, error.message);
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve resume document',
+      defaultCode: 'RESUME_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 

@@ -8,11 +8,11 @@ import {
   AlertCircle,
   CheckCircle2,
   KeyRound,
-  Briefcase,
   Loader2,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { ThemeToggle } from '../../components/common/ThemeToggle.jsx';
+import { BrandLogo } from '../../components/common/BrandLogo.jsx';
 
 export const ForgotPasswordPage = () => {
   const { resetPassword, isConfigured, formatAuthError } = useAuth();
@@ -59,13 +59,11 @@ export const ForgotPasswordPage = () => {
         <ThemeToggle />
       </div>
 
-      <Link to="/" className="flex items-center gap-2.5 mb-8">
-        <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25">
-          <Briefcase className="w-5 h-5" />
-        </div>
-        <span className="font-bold text-lg text-slate-900 dark:text-slate-100 tracking-tight">
-          Ai Job Agent
-        </span>
+      <Link to="/" className="flex items-center gap-2.5 mb-8 group">
+        <BrandLogo
+          size="md"
+          wordmarkClassName="font-bold text-lg text-slate-900 dark:text-slate-100 tracking-tight"
+        />
       </Link>
 
       <motion.div

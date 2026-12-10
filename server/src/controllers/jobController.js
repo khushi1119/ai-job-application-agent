@@ -4,6 +4,7 @@ import { syncAllJobBoards } from '../services/jobIntegrationService.js';
 import {
   getRecommendedJobsForUser,
   invalidateActiveJobsCache,
+  sanitizeForServerLog,
 } from '../services/recommendationService.js';
 import { findOrCreateUserFromFirebase } from '../services/userService.js';
 import Profile from '../models/Profile.js';
@@ -15,6 +16,7 @@ import {
   DOMAIN_LABELS,
 } from '../utils/careerDomainClassifier.js';
 import { sendSuccess, sendError } from '../utils/apiResponse.js';
+import { buildSafeControllerError } from '../middleware/errorHandler.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -99,12 +101,11 @@ export const getJobs = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getJobs controller:', error);
-    return sendError(
-      res,
-      'Failed to retrieve job listings',
-      error.statusCode || 500,
-      error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve job listings',
+      defaultCode: 'JOBS_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -135,13 +136,11 @@ export const getJob = async (req, res) => {
     );
   } catch (error) {
     logger.error(`Error in getJob controller for ID ${req.params?.id}:`, error);
-    const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      'Failed to retrieve job details',
-      statusCode,
-      error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve job details',
+      defaultCode: 'JOB_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -162,12 +161,11 @@ export const syncJobs = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in syncJobs controller:', error);
-    return sendError(
-      res,
-      'Failed to synchronize job listings',
-      500,
-      error.message
-    );
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to synchronize job listings',
+      defaultCode: 'JOB_SYNC_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -211,14 +209,34 @@ export const getRecommendedJobs = async (req, res) => {
       logger.debug('Client closed connection before recommendations finished');
       return;
     }
-    logger.error('Error in getRecommendedJobs controller:', error);
     const statusCode = error.statusCode || 500;
-    return sendError(
-      res,
-      error.message || 'Failed to generate job recommendations',
-      statusCode,
-      error.code || error.message
+    const errorCode =
+      typeof error.code === 'string' && error.code.trim()
+        ? error.code.trim()
+        : statusCode >= 500
+          ? 'RECOMMENDATION_FAILED'
+          : 'INVALID_REQUEST';
+
+    logger.error(
+      `Error in getRecommendedJobs controller [${errorCode}] (status ${statusCode}): ${sanitizeForServerLog(error?.message || 'Unexpected error')}`
     );
+
+    const rawMessage = typeof error.message === 'string' ? error.message : '';
+    const containsSensitiveInternalInfo =
+      /(\/[^\s/]+\/|\\[^\s\\]+\\|[A-Za-z]:\\|Traceback\b|File\s+"|SyntaxError\b|ModuleNotFoundError\b|at\s+\S+\s+\()/i.test(
+        rawMessage
+      );
+
+    let safeMessage = 'Failed to generate job recommendations';
+    if (errorCode === 'ML_TIMEOUT' && rawMessage && !containsSensitiveInternalInfo) {
+      safeMessage = rawMessage;
+    } else if (statusCode < 500 && rawMessage && !containsSensitiveInternalInfo) {
+      safeMessage = rawMessage;
+    } else if (errorCode.startsWith('ML_') && rawMessage && !containsSensitiveInternalInfo) {
+      safeMessage = rawMessage;
+    }
+
+    return sendError(res, safeMessage, statusCode, errorCode);
   } finally {
     if (typeof req?.off === 'function') {
       req.off('close', onClose);

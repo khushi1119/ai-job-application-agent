@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Briefcase,
@@ -21,11 +21,13 @@ import { useAuth } from '../../context/AuthContext.jsx';
 import { profileService, resumeService, applicationService } from '../../services/api.js';
 import { UpdateResumeModal } from '../../components/dashboard/UpdateResumeModal.jsx';
 import { calculateProfileCompletion, calculateSectionCompletion } from '../../utils/helpers.js';
+import { getResumeParsingStatus, runRetryExtraction } from '../../utils/resumeHelpers.js';
 
 export const DashboardOverviewPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { currentUser, mongoUser } = useAuth();
+  const { currentUser, mongoUser, syncUser } = useAuth();
+  const isRetryingRef = useRef(false);
 
   const [isLoading, setIsLoading] = useState(true);
   const [fetchError, setFetchError] = useState(null);
@@ -39,6 +41,8 @@ export const DashboardOverviewPage = () => {
     offer: 0,
   });
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+  const [isRetryingParsing, setIsRetryingParsing] = useState(false);
+  const [retryError, setRetryError] = useState('');
   const [jobSearchQuery, setJobSearchQuery] = useState('');
 
   // Extract candidate first name
@@ -110,6 +114,7 @@ export const DashboardOverviewPage = () => {
       if (errorMessages.length > 0) {
         setFetchError(errorMessages.join('. '));
       }
+      setRetryError('');
     } catch (err) {
       const msg = err.message || 'An unexpected error occurred while loading dashboard data';
       setFetchError(msg);
@@ -119,6 +124,31 @@ export const DashboardOverviewPage = () => {
       setIsLoading(false);
     }
   }, []);
+
+  const handleRetryParsing = async () => {
+    if (isRetryingRef.current || isRetryingParsing || !resume) return;
+
+    isRetryingRef.current = true;
+    setIsRetryingParsing(true);
+    setRetryError('');
+
+    try {
+      const result = await runRetryExtraction({
+        currentResume: resume,
+        isBusy: false,
+        extractResumeFn: () => resumeService.extractResume(),
+        syncUserFn: syncUser,
+        onRefreshFn: fetchDashboardData,
+      });
+
+      if (!result.success) {
+        setRetryError(result.error);
+      }
+    } finally {
+      setIsRetryingParsing(false);
+      isRetryingRef.current = false;
+    }
+  };
 
   useEffect(() => {
     fetchDashboardData();
@@ -233,14 +263,34 @@ export const DashboardOverviewPage = () => {
             </span>
           ),
           note: (
-            <div className="p-4 rounded-xl bg-red-50/70 dark:bg-red-950/40 border border-red-200/80 dark:border-red-800/60 flex items-start gap-3">
-              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
-              <div className="space-y-0.5 text-xs text-red-950 dark:text-red-200">
-                <p className="font-bold">Parsing failed</p>
-                <p className="text-red-800 dark:text-red-300 leading-relaxed">
-                  Could not extract structured data. Please update with a clean PDF or Word document.
-                </p>
+            <div className="p-4 rounded-xl bg-red-50/70 dark:bg-red-950/40 border border-red-200/80 dark:border-red-800/60 space-y-3">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+                <div className="space-y-0.5 text-xs text-red-950 dark:text-red-200">
+                  <p className="font-bold">Parsing failed</p>
+                  <p className="text-red-800 dark:text-red-300 leading-relaxed">
+                    Your file is saved safely. Retry AI parsing or update with a new document.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleRetryParsing}
+                disabled={isRetryingParsing}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-xl transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isRetryingParsing ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Retrying AI Parsing...</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry AI Parsing</span>
+                  </>
+                )}
+              </button>
             </div>
           ),
         };
@@ -253,14 +303,34 @@ export const DashboardOverviewPage = () => {
             </span>
           ),
           note: (
-            <div className="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 flex items-start gap-3">
-              <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
-              <div className="space-y-0.5 text-xs text-amber-950 dark:text-amber-200">
-                <p className="font-bold">Waiting to be parsed</p>
-                <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
-                  Your document has been stored and is queued for extraction.
-                </p>
+            <div className="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 space-y-3">
+              <div className="flex items-start gap-3">
+                <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+                <div className="space-y-0.5 text-xs text-amber-950 dark:text-amber-200">
+                  <p className="font-bold">Waiting to be parsed</p>
+                  <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+                    Your document has been stored safely and is ready for AI extraction.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleRetryParsing}
+                disabled={isRetryingParsing}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-xl transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isRetryingParsing ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Analyzing Resume...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Retry AI Parsing</span>
+                  </>
+                )}
+              </button>
             </div>
           ),
         };
@@ -273,14 +343,25 @@ export const DashboardOverviewPage = () => {
             </span>
           ),
           note: (
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-start gap-3">
-              <FileText className="w-4 h-4 text-slate-500 dark:text-slate-400 mt-0.5 shrink-0" />
-              <div className="space-y-0.5 text-xs text-slate-800 dark:text-slate-200">
-                <p className="font-bold">Document stored</p>
-                <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Your master resume has been saved. Trigger re-parsing to update qualifications.
-                </p>
+            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+              <div className="flex items-start gap-3">
+                <FileText className="w-4 h-4 text-slate-500 dark:text-slate-400 mt-0.5 shrink-0" />
+                <div className="space-y-0.5 text-xs text-slate-800 dark:text-slate-200">
+                  <p className="font-bold">Document stored</p>
+                  <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                    Your master resume has been saved. Trigger re-parsing to update qualifications.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleRetryParsing}
+                disabled={isRetryingParsing}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRetryingParsing ? 'animate-spin' : ''}`} />
+                <span>{isRetryingParsing ? 'Retrying AI Parsing...' : 'Retry AI Parsing'}</span>
+              </button>
             </div>
           ),
         };
@@ -288,7 +369,7 @@ export const DashboardOverviewPage = () => {
   };
 
   const statusConfig = resume
-    ? getParsingStatusConfig(resume?.parsed?.parsingStatus)
+    ? getParsingStatusConfig(getResumeParsingStatus(resume))
     : null;
 
   return (
@@ -874,8 +955,12 @@ export const DashboardOverviewPage = () => {
 
                     <button
                       type="button"
-                      onClick={() => setIsUpdateModalOpen(true)}
-                      className="w-full py-2.5 px-3 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-transparent dark:border-slate-700 text-xs sm:text-sm font-medium rounded-xl transition-colors flex items-center justify-center gap-1.5"
+                      onClick={() => {
+                        setRetryError('');
+                        setIsUpdateModalOpen(true);
+                      }}
+                      disabled={isRetryingParsing}
+                      className="w-full py-2.5 px-3 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-transparent dark:border-slate-700 text-xs sm:text-sm font-medium rounded-xl transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Update Resume</span>
@@ -883,8 +968,16 @@ export const DashboardOverviewPage = () => {
                   </div>
                 </div>
 
-                {/* Status Note Box */}
-                {statusConfig?.note}
+                {/* Status Note Box & Retry Error */}
+                <div className="space-y-3">
+                  {statusConfig?.note}
+                  {retryError && (
+                    <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-red-500 dark:text-red-400" />
+                      <span>{retryError}</span>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               /* Clean Empty State: No resume uploaded yet */

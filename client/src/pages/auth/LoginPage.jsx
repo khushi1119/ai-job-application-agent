@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
@@ -9,7 +9,6 @@ import {
   ArrowRight,
   ArrowLeft,
   AlertCircle,
-  Briefcase,
   Sparkles,
   CheckCircle2,
   Loader2,
@@ -20,12 +19,29 @@ import {
 import { useAuth } from '../../context/AuthContext.jsx';
 import { GoogleIcon } from '../../components/common/GoogleIcon.jsx';
 import { ThemeToggle } from '../../components/common/ThemeToggle.jsx';
+import { BrandLogo } from '../../components/common/BrandLogo.jsx';
+import {
+  AuthSyncRecovery,
+  resolvePostAuthDestination,
+} from '../../components/common/ProtectedRoute.jsx';
 
 export const LoginPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const shouldReduceMotion = useReducedMotion();
-  const { login, loginWithGoogle, currentUser, isConfigured, formatAuthError } = useAuth();
+  const hasNavigatedRef = useRef(false);
+  const {
+    login,
+    loginWithGoogle,
+    currentUser,
+    mongoUser,
+    isSyncing,
+    syncError,
+    syncUser,
+    logout,
+    isConfigured,
+    formatAuthError,
+  } = useAuth();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -34,17 +50,21 @@ export const LoginPage = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
-  const getDestination = () => {
-    const target = location.state?.from?.pathname;
-    return target && target !== '/login' && target !== '/signup' ? target : '/dashboard';
-  };
-
-  // Redirect if already authenticated
+  // Redirect only after both Firebase auth and MongoDB sync complete
   useEffect(() => {
-    if (currentUser) {
-      navigate(getDestination(), { replace: true });
+    if (!currentUser) {
+      hasNavigatedRef.current = false;
+      return;
     }
-  }, [currentUser, navigate, location]);
+
+    if (mongoUser && !isSyncing && !hasNavigatedRef.current) {
+      const destination = resolvePostAuthDestination(mongoUser, location.state?.from);
+      if (destination) {
+        hasNavigatedRef.current = true;
+        navigate(destination, { replace: true });
+      }
+    }
+  }, [currentUser, mongoUser, isSyncing, navigate, location]);
 
   const validateForm = () => {
     const newErrors = {};
@@ -72,7 +92,6 @@ export const LoginPage = () => {
     setIsLoading(true);
     try {
       await login(email.trim(), password);
-      navigate(getDestination(), { replace: true });
     } catch (err) {
       setErrors({ form: err.friendlyMessage || formatAuthError(err) });
     } finally {
@@ -85,7 +104,6 @@ export const LoginPage = () => {
     setIsGoogleLoading(true);
     try {
       await loginWithGoogle();
-      navigate(getDestination(), { replace: true });
     } catch (err) {
       setErrors({ form: err.friendlyMessage || formatAuthError(err) });
     } finally {
@@ -93,19 +111,28 @@ export const LoginPage = () => {
     }
   };
 
+  if (currentUser && !mongoUser && syncError && !isSyncing) {
+    return (
+      <AuthSyncRecovery
+        syncError={syncError}
+        isSyncing={isSyncing}
+        onRetry={syncUser}
+        onSignOut={logout}
+      />
+    );
+  }
+
   return (
     <div className="fixed inset-0 z-50 w-full min-h-screen bg-[#F6F8FC] dark:bg-[#070D18] flex flex-col lg:flex-row overflow-y-auto font-sans transition-colors duration-300">
       {/* ======================================================== */}
       {/* MOBILE COMPACT HEADER (< lg)                              */}
       {/* ======================================================== */}
       <div className="lg:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-5 py-4 flex items-center justify-between shrink-0">
-        <Link to="/" className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm">
-            <Briefcase className="w-4 h-4" />
-          </div>
-          <span className="font-bold text-sm tracking-tight text-slate-900 dark:text-slate-100">
-            Ai Job Agent
-          </span>
+        <Link to="/" className="flex items-center gap-2.5 group">
+          <BrandLogo
+            size="sm"
+            wordmarkClassName="font-bold text-sm tracking-tight text-slate-900 dark:text-slate-100"
+          />
         </Link>
 
         <div className="flex items-center gap-3">
@@ -131,14 +158,10 @@ export const LoginPage = () => {
         {/* Top header */}
         <div className="relative z-10 flex items-center justify-between">
           <Link to="/" className="flex items-center gap-3 group focus:outline-none">
-            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shadow-blue-500/25 group-hover:scale-105 transition-transform shrink-0">
-              <Briefcase className="w-5 h-5" />
-            </div>
-            <div>
-              <span className="font-bold text-lg text-white tracking-tight">
-                Ai Job Agent
-              </span>
-            </div>
+            <BrandLogo
+              size="lg"
+              wordmarkClassName="font-bold text-lg text-white tracking-tight"
+            />
           </Link>
 
           <Link
@@ -197,7 +220,7 @@ export const LoginPage = () => {
 
         {/* Bottom copyright */}
         <div className="relative z-10 text-xs text-slate-500">
-          <span>&copy; {new Date().getFullYear()} Ai Job Agent</span>
+          <span>&copy; {new Date().getFullYear()} SkillSync AI</span>
         </div>
       </div>
 

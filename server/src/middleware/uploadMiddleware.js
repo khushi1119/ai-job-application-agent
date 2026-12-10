@@ -5,7 +5,10 @@ import { sendError } from '../utils/apiResponse.js';
 // Use memory storage so file is buffered in RAM before uploading to Cloudinary
 const storage = multer.memoryStorage();
 
-export const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.doc'];
+export const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
+
+export const UNSUPPORTED_FORMAT_MESSAGE =
+  'Only PDF (.pdf) and Word (.docx) documents are supported.';
 
 export const ALLOWED_MIME_TYPES = {
   '.pdf': ['application/pdf', 'application/x-pdf'],
@@ -15,7 +18,6 @@ export const ALLOWED_MIME_TYPES = {
     'application/x-zip-compressed',
     'application/octet-stream',
   ],
-  '.doc': ['application/msword', 'application/octet-stream'],
 };
 
 // Known dangerous/disallowed magic byte signatures
@@ -126,13 +128,21 @@ export const validateResumeBuffer = (buffer, originalname = '', mimetype = '') =
   if (!ALLOWED_EXTENSIONS.includes(ext)) {
     return {
       valid: false,
-      error: `Invalid file extension (${ext || 'none'}). Only PDF (.pdf) and Word (.docx) documents are allowed.`,
+      error: UNSUPPORTED_FORMAT_MESSAGE,
+      code: 'INVALID_FILE_TYPE',
+    };
+  }
+
+  const normalizedMime = (mimetype || '').trim().toLowerCase();
+  if (normalizedMime === 'application/msword') {
+    return {
+      valid: false,
+      error: UNSUPPORTED_FORMAT_MESSAGE,
       code: 'INVALID_FILE_TYPE',
     };
   }
 
   const allowedMimes = ALLOWED_MIME_TYPES[ext] || [];
-  const normalizedMime = (mimetype || '').trim().toLowerCase();
   if (normalizedMime && !allowedMimes.includes(normalizedMime)) {
     return {
       valid: false,
@@ -148,6 +158,14 @@ export const validateResumeBuffer = (buffer, originalname = '', mimetype = '') =
       valid: false,
       error: 'File contains forbidden executable or script content.',
       code: 'INVALID_FILE_CONTENT',
+    };
+  }
+
+  if (detectedFormat === 'doc') {
+    return {
+      valid: false,
+      error: UNSUPPORTED_FORMAT_MESSAGE,
+      code: 'INVALID_FILE_TYPE',
     };
   }
 
@@ -175,14 +193,6 @@ export const validateResumeBuffer = (buffer, originalname = '', mimetype = '') =
         code: 'FILE_TYPE_MISMATCH',
       };
     }
-  } else if (ext === '.doc') {
-    if (detectedFormat !== 'doc') {
-      return {
-        valid: false,
-        error: 'File content does not match a valid legacy Word document (.doc) structure.',
-        code: 'FILE_TYPE_MISMATCH',
-      };
-    }
   }
 
   return { valid: true };
@@ -195,7 +205,13 @@ const fileFilter = (req, file, cb) => {
   const mime = (file.mimetype || '').trim().toLowerCase();
 
   if (!ALLOWED_EXTENSIONS.includes(ext)) {
-    const error = new Error('Invalid file extension. Only PDF (.pdf) and Word (.docx) documents are allowed.');
+    const error = new Error(UNSUPPORTED_FORMAT_MESSAGE);
+    error.code = 'INVALID_FILE_TYPE';
+    return cb(error, false);
+  }
+
+  if (mime === 'application/msword') {
+    const error = new Error(UNSUPPORTED_FORMAT_MESSAGE);
     error.code = 'INVALID_FILE_TYPE';
     return cb(error, false);
   }
@@ -243,7 +259,7 @@ export const handleResumeUpload = (req, res, next) => {
       if (err.code === 'INVALID_FILE_TYPE') {
         return sendError(
           res,
-          'Invalid file format. Please upload a valid PDF (.pdf) or Word document (.docx).',
+          UNSUPPORTED_FORMAT_MESSAGE,
           400,
           'INVALID_FILE_TYPE'
         );

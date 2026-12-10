@@ -1,5 +1,5 @@
 export const APP_CONFIG = {
-  NAME: 'AI Job Application Agent',
+  NAME: 'SkillSync AI',
   VERSION: '1.0.0',
   ENV: import.meta.env.MODE,
 };

@@ -1,8 +1,9 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bot, UserCheck, ArrowLeft, LogOut, CheckCircle2, FileText, Sparkles } from 'lucide-react';
+import { UserCheck, ArrowLeft, LogOut, CheckCircle2, FileText, Sparkles } from 'lucide-react';
 import { Button, Card, Badge } from '../../components/ui/index.js';
 import { useAuth } from '../../context/AuthContext.jsx';
+import { BrandLogoMark } from '../../components/common/BrandLogo.jsx';
 
 export const ProfileSetupPlaceholderPage = () => {
   const navigate = useNavigate();
@@ -32,13 +33,11 @@ export const ProfileSetupPlaceholderPage = () => {
       {/* Top Navigation Bar with Logout */}
       <header className="h-[72px] px-4 sm:px-8 border-b border-[#BEB5A9]/20 bg-[#1c130a]/90 backdrop-blur-xl flex items-center justify-between sticky top-0 z-30 select-none">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#6E473B] to-[#291C0E] border border-[#A78D78]/40 flex items-center justify-center text-[#f3ece1] shadow-sm">
-            <Bot className="w-5 h-5 text-[#f3ece1]" />
-          </div>
+          <BrandLogoMark size="lg" />
           <div>
             <div className="flex items-center gap-2">
               <span className="font-bold text-lg text-[#f3ece1] tracking-tight">
-                AI Job Agent
+                SkillSync AI
               </span>
               <Badge variant="rose" size="sm" className="text-[11px] font-semibold">
                 Onboarding

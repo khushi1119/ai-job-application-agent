@@ -17,8 +17,10 @@ export const escapeRegex = (str) => {
 export const MAX_PAGE_LIMIT = 50;
 export const DEFAULT_PAGE_LIMIT = 10;
 export const CANDIDATE_WINDOW_LIMIT = 100;
+export const JOB_SCAN_BATCH_SIZE = 200;
 export const SEARCH_JOBS_PROJECTION =
   '_id title company location description requirements salaryRange sourceUrl platform createdAt lastVerifiedAt status isClosed';
+export const RANKING_JOBS_PROJECTION = '_id title location description createdAt isClosed status';
 
 import { getDomainTitleRegex } from '../utils/careerDomainClassifier.js';
 import {
@@ -28,13 +30,130 @@ import {
   SENIORITY_TIERS,
 } from '../utils/jobMatchingFilters.js';
 
-const getSortPriority = (job) => {
-  const tier = getSeniorityTier(job);
-  const isEligibleLocation = isIndiaOrEligibleRemote(job);
+const compareIdsDesc = (idA, idB) => {
+  const strA = idA ? String(idA) : '';
+  const strB = idB ? String(idB) : '';
+  if (strA === strB) return 0;
+  return strB > strA ? 1 : -1;
+};
+
+const computeSortPriority = (tier, isEligibleLocation) => {
   if (tier === SENIORITY_TIERS.TIER_1_STUDENT_ENTRY) return isEligibleLocation ? 0 : 2;
   if (tier === SENIORITY_TIERS.TIER_2_MID_LEVEL_IC) return isEligibleLocation ? 1 : 3;
   if (tier === SENIORITY_TIERS.TIER_3_SENIOR_LEAD) return isEligibleLocation ? 4 : 5;
   return 6;
+};
+
+const getSortPriority = (job) => {
+  return computeSortPriority(getSeniorityTier(job), isIndiaOrEligibleRemote(job));
+};
+
+const annotateJob = (job, precomputed = null) => {
+  const tier = precomputed?.seniorityTier ?? getSeniorityTier(job);
+  const eligible = precomputed?.isIndiaOrEligibleRemote ?? isIndiaOrEligibleRemote(job);
+  return {
+    ...job,
+    seniorityTier: tier,
+    seniorityLabel: getSeniorityLabel(tier),
+    isEntryLevel: tier === SENIORITY_TIERS.TIER_1_STUDENT_ENTRY,
+    isIndiaOrEligibleRemote: eligible,
+  };
+};
+
+const matchesExperienceFilter = (tier, experienceLevel) => {
+  if (experienceLevel === 'entry') return tier === SENIORITY_TIERS.TIER_1_STUDENT_ENTRY;
+  if (experienceLevel === 'mid') return tier === SENIORITY_TIERS.TIER_2_MID_LEVEL_IC;
+  if (experienceLevel === 'senior') return tier >= SENIORITY_TIERS.TIER_3_SENIOR_LEAD;
+  return true;
+};
+
+const buildCursorFilter = (baseQuery, cursor) => {
+  if (!cursor || cursor.createdAt == null || cursor._id == null) {
+    return baseQuery;
+  }
+
+  const cursorClause = {
+    $or: [
+      { createdAt: { $lt: cursor.createdAt } },
+      { createdAt: cursor.createdAt, _id: { $lt: cursor._id } },
+    ],
+  };
+
+  return { $and: [baseQuery, cursorClause] };
+};
+
+/**
+ * Scan matching jobs using deterministic { createdAt: -1, _id: -1 } cursor batches,
+ * classifying and discarding descriptions immediately after each batch to minimize memory.
+ */
+export const scanAndClassifyJobs = async ({
+  query,
+  projection,
+  experienceLevel,
+  retainFullDoc,
+}) => {
+  const evaluated = [];
+  const seenIds = new Set();
+  let cursor = null;
+  let fallbackSkip = 0;
+
+  while (true) {
+    const batchFilter = buildCursorFilter(query, cursor);
+    let batchQuery = Job.find(batchFilter);
+    if (typeof batchQuery.select === 'function') {
+      batchQuery = batchQuery.select(projection);
+    }
+
+    const batch = await batchQuery
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(cursor ? 0 : fallbackSkip)
+      .limit(JOB_SCAN_BATCH_SIZE)
+      .lean();
+
+    if (!Array.isArray(batch) || batch.length === 0) {
+      break;
+    }
+
+    let unseenCount = 0;
+    for (const doc of batch) {
+      if (doc?._id) {
+        const idKey = String(doc._id);
+        if (seenIds.has(idKey)) {
+          continue;
+        }
+        seenIds.add(idKey);
+      }
+
+      unseenCount += 1;
+      const tier = getSeniorityTier(doc);
+      if (!matchesExperienceFilter(tier, experienceLevel)) {
+        continue;
+      }
+
+      const eligible = isIndiaOrEligibleRemote(doc);
+      evaluated.push({
+        _id: doc._id,
+        createdAt: doc.createdAt,
+        seniorityTier: tier,
+        isIndiaOrEligibleRemote: eligible,
+        sortPriority: computeSortPriority(tier, eligible),
+        fullDoc: retainFullDoc ? doc : null,
+      });
+    }
+
+    if (batch.length < JOB_SCAN_BATCH_SIZE || unseenCount === 0) {
+      break;
+    }
+
+    const lastDoc = batch[batch.length - 1];
+    if (lastDoc?.createdAt != null && lastDoc?._id != null) {
+      cursor = { createdAt: lastDoc.createdAt, _id: lastDoc._id };
+    } else {
+      fallbackSkip += batch.length;
+    }
+  }
+
+  return evaluated;
 };
 
 /**
@@ -111,58 +230,77 @@ export const searchJobs = async (params = {}) => {
 
   const skip = (pageNum - 1) * limitNum;
 
-  // 6. Query execution and fresher prioritization
+  // 6. Query execution, filtering, sorting, and accurate pagination
   let jobs = [];
   let total = 0;
+  const needsInMemorySeniorityOrOrder = Boolean(
+    prioritizeFresher || (experienceLevel && experienceLevel !== 'all')
+  );
 
-  if (prioritizeFresher || (experienceLevel && experienceLevel !== 'all')) {
-    // When prioritizing early career or filtering by experience tier, retrieve candidates
-    // with projection and a 100-job candidate window to optimize performance and prevent query timeouts
-    let candidateQuery = Job.find(query);
-    if (typeof candidateQuery.select === 'function') {
-      candidateQuery = candidateQuery.select(SEARCH_JOBS_PROJECTION);
-    }
+  if (needsInMemorySeniorityOrOrder) {
+    const totalCount = await Job.countDocuments(query);
 
-    const [allCandidateJobs, count] = await Promise.all([
-      candidateQuery
-        .sort({ createdAt: -1 })
-        .skip(0)
-        .limit(CANDIDATE_WINDOW_LIMIT)
-        .lean(),
-      Job.countDocuments(query),
-    ]);
+    if (totalCount > 0) {
+      // For small catalogs (<= 100), load full projection once; for larger catalogs (> 100),
+      // cursor-scan lightweight fields per batch and release descriptions before next batch.
+      const useTwoPassHydration = totalCount > CANDIDATE_WINDOW_LIMIT;
+      const scanProjection = useTwoPassHydration
+        ? RANKING_JOBS_PROJECTION
+        : SEARCH_JOBS_PROJECTION;
 
-    let filtered = [...(allCandidateJobs || [])];
-    if (experienceLevel === 'entry') {
-      filtered = filtered.filter((j) => getSeniorityTier(j) === SENIORITY_TIERS.TIER_1_STUDENT_ENTRY);
-    } else if (experienceLevel === 'mid') {
-      filtered = filtered.filter((j) => getSeniorityTier(j) === SENIORITY_TIERS.TIER_2_MID_LEVEL_IC);
-    } else if (experienceLevel === 'senior') {
-      filtered = filtered.filter((j) => getSeniorityTier(j) >= SENIORITY_TIERS.TIER_3_SENIOR_LEAD);
-    }
-
-    if (prioritizeFresher) {
-      filtered.sort((a, b) => {
-        const pA = getSortPriority(a);
-        const pB = getSortPriority(b);
-        if (pA !== pB) return pA - pB;
-        return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+      const evaluated = await scanAndClassifyJobs({
+        query,
+        projection: scanProjection,
+        experienceLevel,
+        retainFullDoc: !useTwoPassHydration,
       });
+
+      if (prioritizeFresher) {
+        evaluated.sort((a, b) => {
+          if (a.sortPriority !== b.sortPriority) return a.sortPriority - b.sortPriority;
+          const dateDiff = new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+          if (dateDiff !== 0) return dateDiff;
+          return compareIdsDesc(a._id, b._id);
+        });
+      }
+
+      total = evaluated.length;
+      const pageEntries = evaluated.slice(skip, skip + limitNum);
+
+      if (pageEntries.length > 0) {
+        if (!useTwoPassHydration) {
+          jobs = pageEntries.map((entry) => annotateJob(entry.fullDoc, entry));
+        } else {
+          const pageIds = pageEntries.map((entry) => entry._id).filter(Boolean);
+          let hydratedById = new Map();
+
+          if (pageIds.length > 0) {
+            let hydrateQuery = Job.find({ _id: { $in: pageIds } });
+            if (typeof hydrateQuery.select === 'function') {
+              hydrateQuery = hydrateQuery.select(SEARCH_JOBS_PROJECTION);
+            }
+            const hydratedDocs = await hydrateQuery
+              .sort({ createdAt: -1, _id: -1 })
+              .skip(0)
+              .limit(pageIds.length)
+              .lean();
+
+            for (const doc of hydratedDocs || []) {
+              if (doc?._id) {
+                hydratedById.set(String(doc._id), doc);
+              }
+            }
+          }
+
+          jobs = pageEntries
+            .map((entry) => {
+              const doc = entry._id ? hydratedById.get(String(entry._id)) : null;
+              return doc ? annotateJob(doc, entry) : null;
+            })
+            .filter(Boolean);
+        }
+      }
     }
-
-    total = experienceLevel && experienceLevel !== 'all' ? filtered.length : count;
-    const paged = filtered.slice(skip, skip + limitNum);
-
-    jobs = paged.map((j) => {
-      const tier = getSeniorityTier(j);
-      return {
-        ...j,
-        seniorityTier: tier,
-        seniorityLabel: getSeniorityLabel(tier),
-        isEntryLevel: tier === SENIORITY_TIERS.TIER_1_STUDENT_ENTRY,
-        isIndiaOrEligibleRemote: isIndiaOrEligibleRemote(j),
-      };
-    });
   } else {
     let rawQuery = Job.find(query);
     if (typeof rawQuery.select === 'function') {
@@ -171,7 +309,7 @@ export const searchJobs = async (params = {}) => {
 
     const [rawJobs, count] = await Promise.all([
       rawQuery
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limitNum)
         .lean(),
@@ -179,16 +317,7 @@ export const searchJobs = async (params = {}) => {
     ]);
 
     total = count;
-    jobs = (rawJobs || []).map((j) => {
-      const tier = getSeniorityTier(j);
-      return {
-        ...j,
-        seniorityTier: tier,
-        seniorityLabel: getSeniorityLabel(tier),
-        isEntryLevel: tier === SENIORITY_TIERS.TIER_1_STUDENT_ENTRY,
-        isIndiaOrEligibleRemote: isIndiaOrEligibleRemote(j),
-      };
-    });
+    jobs = (rawJobs || []).map((j) => annotateJob(j));
   }
 
   const totalPages = Math.ceil(total / limitNum) || 0;

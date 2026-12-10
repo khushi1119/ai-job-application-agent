@@ -1,6 +1,7 @@
 import { getMyProfile, createOrUpdateProfile } from '../services/profileService.js';
 import { findOrCreateUserFromFirebase } from '../services/userService.js';
 import { sendSuccess, sendError } from '../utils/apiResponse.js';
+import { buildSafeControllerError } from '../middleware/errorHandler.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -20,7 +21,11 @@ export const getProfile = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in getProfile controller:', error);
-    return sendError(res, 'Failed to retrieve profile', 500, error.message);
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage: 'Failed to retrieve profile',
+      defaultCode: 'PROFILE_FETCH_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
@@ -45,10 +50,14 @@ export const updateProfile = async (req, res) => {
     );
   } catch (error) {
     logger.error('Error in updateProfile controller:', error);
-    if (error.name === 'ValidationError') {
-      return sendError(res, error.message || 'Validation failed for profile data', 400, error.message);
-    }
-    return sendError(res, 'Failed to update profile', 500, error.message);
+    const { statusCode, message, code } = buildSafeControllerError(error, {
+      fallbackMessage:
+        error.name === 'ValidationError'
+          ? 'Validation failed for profile data'
+          : 'Failed to update profile',
+      defaultCode: 'PROFILE_UPDATE_FAILED',
+    });
+    return sendError(res, message, statusCode, code);
   }
 };
 
