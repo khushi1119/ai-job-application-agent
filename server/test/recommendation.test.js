@@ -2485,5 +2485,203 @@ describe('ML Job Recommendation Service & Controller Tests', () => {
       await new Promise((r) => setTimeout(r, 60));
       assert.deepEqual(mockChild.killCalls, ['SIGTERM']);
     });
+
+    test('handles asynchronous stdin EPIPE on early child exit without crashing and preserves ML_MISSING_DEPENDENCY + JS fallback', async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-epipe-real-'));
+      const earlyExitScript = path.join(tempDir, 'early_exit_missing_sklearn.js');
+
+      // Exit immediately without reading stdin so writing a >150KB payload triggers kernel EPIPE
+      fs.writeFileSync(
+        earlyExitScript,
+        `process.stdout.write(JSON.stringify({ success: false, error: 'scikit-learn is not installed in the Python environment' }));
+         process.exit(1);`
+      );
+
+      const largeJobs = Array.from({ length: 180 }, (_, idx) => ({
+        id: `job-epipe-${idx}`,
+        title: idx === 0 ? 'React Frontend Engineer' : `General Role ${idx}`,
+        company: 'Acme Corp',
+        description: `${'React TypeScript Nodejs '.repeat(40)} role ${idx}`,
+        requirements: ['React', 'TypeScript'],
+      }));
+
+      let uncaughtCount = 0;
+      const onUncaught = () => {
+        uncaughtCount += 1;
+      };
+      process.on('uncaughtException', onUncaught);
+
+      try {
+        await assert.rejects(
+          () =>
+            invokePythonRecommender(
+              { candidate: { skills: ['React', 'TypeScript'], summary: 'React Engineer' }, jobs: largeJobs },
+              {
+                pythonPath: process.execPath,
+                scriptPath: earlyExitScript,
+                timeoutMs: 5000,
+              }
+            ),
+          (err) => err.code === 'ML_MISSING_DEPENDENCY' && err.statusCode === 500
+        );
+
+        // Verify getRecommendedJobsForUser falls back cleanly to JS TF-IDF without crashing
+        const origProfileFindOne = Profile.findOne;
+        const origResumeFindOne = Resume.findOne;
+        const origJobFind = Job.find;
+
+        Profile.findOne = () => ({
+          lean: async () => ({ skills: ['React', 'TypeScript'], summary: 'Frontend engineer' }),
+        });
+        Resume.findOne = () => ({ sort: () => ({ lean: async () => null }) });
+        Job.find = () => ({
+          select: () => ({
+            lean: async () => [{ ...mockJob1, isClosed: false }],
+          }),
+        });
+        invalidateActiveJobsCache({ reset: true });
+
+        try {
+          const recResult = await getRecommendedJobsForUser(userAId, {
+            locationPreference: 'all',
+            pythonPath: process.execPath,
+            scriptPath: earlyExitScript,
+          });
+          assert.equal(recResult.jobs.length, 1);
+          assert.equal(recResult.jobs[0]._id.toString(), job1Id.toString());
+        } finally {
+          Profile.findOne = origProfileFindOne;
+          Resume.findOne = origResumeFindOne;
+          Job.find = origJobFind;
+        }
+
+        // Wait a tick for any late socket WriteWrap error events
+        await new Promise((r) => setTimeout(r, 50));
+        assert.equal(uncaughtCount, 0, 'Must never throw uncaughtException on async stdin EPIPE');
+      } finally {
+        process.removeListener('uncaughtException', onUncaught);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    test('invokePythonRecommender safely handles mock async stdin EPIPE before and after close, and lingering broken pipes', async () => {
+      // 1. EPIPE emitted before close + post-close nextTick EPIPE must not double-settle or crash
+      const mockChildEarly = createMockChild({ exitOnSigterm: false });
+      mockChildEarly.stdin.end = () => {
+        queueMicrotask(() => {
+          const epipeErr = new Error('write EPIPE');
+          epipeErr.code = 'EPIPE';
+          mockChildEarly.stdin.emit('error', epipeErr);
+        });
+        setTimeout(() => {
+          mockChildEarly.stdout.push('{"success":false,"error":"No module named sklearn"}');
+          mockChildEarly.exitCode = 1;
+          mockChildEarly.emit('exit', 1, null);
+          mockChildEarly.emit('close', 1, null);
+          // Second delayed EPIPE after close/settlement must still be caught safely
+          process.nextTick(() => {
+            const lateEpipe = new Error('write EPIPE late');
+            lateEpipe.code = 'EPIPE';
+            mockChildEarly.stdin.emit('error', lateEpipe);
+          });
+        }, 10);
+      };
+
+      await assert.rejects(
+        () =>
+          invokePythonRecommender(
+            { candidate: { skills: ['React'] }, jobs: [{ id: '1', title: 'Dev' }] },
+            {
+              pythonPath: process.execPath,
+              scriptPath: resolveRecommenderScript(),
+              timeoutMs: 5000,
+              killGraceMs: 25,
+              spawnFn: () => mockChildEarly,
+            }
+          ),
+        (err) => err.code === 'ML_MISSING_DEPENDENCY' && err.statusCode === 500
+      );
+      assert.deepEqual(mockChildEarly.killCalls, []);
+
+      // 2. Lingering child after async stdin EPIPE triggers SIGTERM cleanup and fails cleanly with ML_EXECUTION_FAILED
+      const mockChildLinger = createMockChild({ exitOnSigterm: true });
+      let stdinWriteCount = 0;
+      mockChildLinger.stdin.end = () => {
+        stdinWriteCount += 1;
+        queueMicrotask(() => {
+          const epipeErr = new Error('write EPIPE');
+          epipeErr.code = 'EPIPE';
+          mockChildLinger.stdin.emit('error', epipeErr);
+        });
+      };
+
+      await assert.rejects(
+        () =>
+          invokePythonRecommender(
+            { candidate: { skills: ['React'] }, jobs: [{ id: '1', title: 'Dev' }] },
+            {
+              pythonPath: process.execPath,
+              scriptPath: resolveRecommenderScript(),
+              timeoutMs: 5000,
+              killGraceMs: 30,
+              spawnFn: () => mockChildLinger,
+            }
+          ),
+        (err) => err.code === 'ML_EXECUTION_FAILED' && err.statusCode === 500
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(stdinWriteCount, 1);
+      assert.deepEqual(mockChildLinger.killCalls, ['SIGTERM']);
+    });
+
+    test('prewarmPythonRecommender handles asynchronous stdin EPIPE on early exit and lingering child cleanly', async () => {
+      // 1. Early-exit child emitting async EPIPE + close(1) resolves cleanly without kill
+      const mockPrewarmEarly = createMockChild({ exitOnSigterm: true });
+      mockPrewarmEarly.stdin.end = () => {
+        queueMicrotask(() => {
+          const epipeErr = new Error('write EPIPE');
+          epipeErr.code = 'EPIPE';
+          mockPrewarmEarly.stdin.emit('error', epipeErr);
+        });
+        setTimeout(() => {
+          mockPrewarmEarly.exitCode = 1;
+          mockPrewarmEarly.emit('exit', 1, null);
+          mockPrewarmEarly.emit('close', 1, null);
+        }, 10);
+      };
+
+      await prewarmPythonRecommender({
+        force: true,
+        pythonPath: process.execPath,
+        scriptPath: resolveRecommenderScript(),
+        killGraceMs: 25,
+        timeoutMs: 5000,
+        spawnFn: () => mockPrewarmEarly,
+      });
+      assert.deepEqual(mockPrewarmEarly.killCalls, []);
+
+      // 2. Lingering child emitting async EPIPE triggers bounded SIGTERM cleanup without post-exit SIGKILL
+      const mockPrewarmLinger = createMockChild({ exitOnSigterm: true });
+      mockPrewarmLinger.stdin.end = () => {
+        queueMicrotask(() => {
+          const epipeErr = new Error('write EPIPE');
+          epipeErr.code = 'EPIPE';
+          mockPrewarmLinger.stdin.emit('error', epipeErr);
+        });
+      };
+
+      await prewarmPythonRecommender({
+        force: true,
+        pythonPath: process.execPath,
+        scriptPath: resolveRecommenderScript(),
+        killGraceMs: 25,
+        timeoutMs: 5000,
+        spawnFn: () => mockPrewarmLinger,
+      });
+
+      await new Promise((r) => setTimeout(r, 70));
+      assert.deepEqual(mockPrewarmLinger.killCalls, ['SIGTERM']);
+    });
   });
 });

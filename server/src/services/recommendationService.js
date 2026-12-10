@@ -410,6 +410,80 @@ export const fetchActiveJobsCatalog = async (options = {}) => {
 let isPrewarmed = false;
 
 /**
+ * Registers an error listener on child.stdin before writing, skips writes once
+ * stdin/child has closed, and handles both early-exit EPIPE and lingering broken pipes safely.
+ */
+const createChildStdinWriter = ({
+  child,
+  payloadString,
+  isChildActive,
+  onSyncError,
+  onAsyncLingeringError,
+  logContext = 'Python ML stdin',
+}) => {
+  let stdinClosed = false;
+  let stdinLingeringTimer = null;
+
+  const clearStdinTimer = () => {
+    if (stdinLingeringTimer) {
+      clearTimeout(stdinLingeringTimer);
+      stdinLingeringTimer = null;
+    }
+  };
+
+  const canWrite = () =>
+    Boolean(child?.stdin) &&
+    !stdinClosed &&
+    !child.stdin.destroyed &&
+    !child.stdin.writableEnded &&
+    isChildActive();
+
+  if (child?.stdin && typeof child.stdin.on === 'function') {
+    child.stdin.on('error', (stdinErr) => {
+      stdinClosed = true;
+      logger.debug(
+        `${logContext} stream error (${stdinErr?.code || 'ERR'}): ${sanitizeForServerLog(stdinErr?.message)}`
+      );
+
+      // Let normal early-exit 'close' settle first so stdout errors (e.g. ML_MISSING_DEPENDENCY)
+      // are preserved; only force-terminate if the child lingers open after stdin failed.
+      if (isChildActive() && !stdinLingeringTimer) {
+        stdinLingeringTimer = setTimeout(() => {
+          stdinLingeringTimer = null;
+          if (isChildActive()) {
+            onAsyncLingeringError?.(stdinErr);
+          }
+        }, 50);
+      }
+    });
+  }
+
+  const writeAndEnd = () => {
+    if (!canWrite()) {
+      return;
+    }
+
+    try {
+      const serialized =
+        typeof payloadString === 'function' ? payloadString() : payloadString;
+      if (!canWrite()) {
+        return;
+      }
+      child.stdin.end(serialized, 'utf8');
+    } catch (writeErr) {
+      stdinClosed = true;
+      clearStdinTimer();
+      onSyncError(writeErr);
+    }
+  };
+
+  return {
+    clearStdinTimer,
+    writeAndEnd,
+  };
+};
+
+/**
  * Pre-warms the Python environment and scikit-learn in the background on server boot.
  * Non-blocking, fails gracefully, does not delay HTTP server startup.
  */
@@ -439,29 +513,28 @@ export const prewarmPythonRecommender = (options = {}) => {
       cwd: path.dirname(scriptPath),
     });
 
+    let prewarmSettled = false;
     let prewarmExited = false;
     let prewarmTerminationStarted = false;
     let prewarmForceKillTimer = null;
+    let prewarmTimer = null;
 
     const isPrewarmAlive = () =>
       !prewarmExited && child.exitCode === null && child.signalCode === null;
 
-    const clearPrewarmTimers = () => {
-      clearTimeout(prewarmTimer);
+    const clearForceKillTimer = () => {
       if (prewarmForceKillTimer) {
         clearTimeout(prewarmForceKillTimer);
         prewarmForceKillTimer = null;
       }
     };
-
-    const onPrewarmExit = () => {
-      prewarmExited = true;
-      clearPrewarmTimers();
+    const clearPrewarmWaitTimers = () => {
+      if (prewarmTimer) {
+        clearTimeout(prewarmTimer);
+        prewarmTimer = null;
+      }
+      stdinWriter.clearStdinTimer();
     };
-
-    if (typeof child.once === 'function') {
-      child.once('exit', onPrewarmExit);
-    }
 
     const terminatePrewarmChild = () => {
       if (prewarmTerminationStarted || !isPrewarmAlive()) {
@@ -492,10 +565,49 @@ export const prewarmPythonRecommender = (options = {}) => {
       }
     };
 
-    const prewarmTimer = setTimeout(() => {
+    const resolvePrewarm = () => {
+      if (prewarmSettled) return;
+      prewarmSettled = true;
+      clearPrewarmWaitTimers();
+      resolve();
+    };
+
+    const stdinWriter = createChildStdinWriter({
+      child,
+      payloadString: () =>
+        JSON.stringify({
+          candidate: { skills: ['software', 'react', 'node'] },
+          jobs: [{ id: 'prewarm', title: 'Developer', description: 'React and Node developer' }],
+          options: { topK: 1, minScore: 0.1 },
+        }),
+      isChildActive: () => !prewarmSettled && isPrewarmAlive(),
+      onSyncError: (err) => {
+        terminatePrewarmChild();
+        logger.debug('ML recommender pre-warm notice (non-fatal):', sanitizeForServerLog(err?.message));
+        resolvePrewarm();
+      },
+      onAsyncLingeringError: (err) => {
+        terminatePrewarmChild();
+        logger.debug('ML recommender pre-warm stdin closed early:', sanitizeForServerLog(err?.message));
+        resolvePrewarm();
+      },
+      logContext: 'ML pre-warm stdin',
+    });
+
+    const onPrewarmExit = () => {
+      prewarmExited = true;
+      clearForceKillTimer();
+      clearPrewarmWaitTimers();
+    };
+
+    if (typeof child.once === 'function') {
+      child.once('exit', onPrewarmExit);
+    }
+
+    prewarmTimer = setTimeout(() => {
       if (!isPrewarmAlive()) return;
       terminatePrewarmChild();
-      resolve();
+      resolvePrewarm();
     }, options.timeoutMs || 15000);
     if (typeof prewarmTimer.unref === 'function') {
       prewarmTimer.unref();
@@ -504,33 +616,22 @@ export const prewarmPythonRecommender = (options = {}) => {
     child.on('error', (err) => {
       onPrewarmExit();
       logger.debug('ML recommender pre-warm notice (non-fatal):', sanitizeForServerLog(err.message));
-      resolve();
+      resolvePrewarm();
     });
 
     child.on('close', (code) => {
       onPrewarmExit();
+      if (prewarmSettled) return;
       if (code === 0) {
         isPrewarmed = true;
         logger.info('ML Python recommender environment pre-warmed successfully.');
       } else {
         logger.debug(`ML recommender pre-warm exited with code ${code}`);
       }
-      resolve();
+      resolvePrewarm();
     });
 
-    try {
-      const minimalPayload = JSON.stringify({
-        candidate: { skills: ['software', 'react', 'node'] },
-        jobs: [{ id: 'prewarm', title: 'Developer', description: 'React and Node developer' }],
-        options: { topK: 1, minScore: 0.1 },
-      });
-      child.stdin.end(minimalPayload, 'utf8');
-    } catch (err) {
-      clearPrewarmTimers();
-      terminatePrewarmChild();
-      logger.debug('ML recommender pre-warm notice (non-fatal):', sanitizeForServerLog(err?.message));
-      resolve();
-    }
+    stdinWriter.writeAndEnd();
   });
 };
 
@@ -586,6 +687,7 @@ export const invokePythonRecommender = (payload, options = {}) => {
     let hasExited = false;
     let terminationStarted = false;
     let forceKillTimer = null;
+    let timer = null;
 
     // Spawn Python subprocess with no shell and explicit cwd
     const child = spawnFn(pythonPath, [scriptPath], {
@@ -634,17 +736,12 @@ export const invokePythonRecommender = (payload, options = {}) => {
       }
     };
 
-    const onChildExit = () => {
-      hasExited = true;
-      clearForceKillTimer();
-    };
-
-    if (typeof child.once === 'function') {
-      child.once('exit', onChildExit);
-    }
-
     const cleanup = () => {
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      stdinWriter.clearStdinTimer();
       if (signal) {
         signal.removeEventListener('abort', onSignalAbort);
       }
@@ -664,6 +761,36 @@ export const invokePythonRecommender = (payload, options = {}) => {
       resolve(val);
     };
 
+    const failStdinCommunication = (writeErr, messagePrefix = 'Failed to write payload to Python ML stdin:') => {
+      terminateChildSafely();
+      logger.error(messagePrefix, sanitizeForServerLog(writeErr?.message));
+      const writeError = new Error('Failed to communicate with ML recommendation engine');
+      writeError.statusCode = 500;
+      writeError.code = 'ML_EXECUTION_FAILED';
+      settleReject(writeError);
+    };
+
+    // Register stdin 'error' handler before attaching close/writing so async EPIPE cannot crash Node
+    const stdinWriter = createChildStdinWriter({
+      child,
+      payloadString: () => JSON.stringify(payload),
+      isChildActive: () => !isSettled && isChildAlive(),
+      onSyncError: (writeErr) => failStdinCommunication(writeErr),
+      onAsyncLingeringError: (stdinErr) =>
+        failStdinCommunication(stdinErr, 'Python ML stdin closed unexpectedly:'),
+      logContext: 'Python ML stdin',
+    });
+
+    const onChildExit = () => {
+      hasExited = true;
+      clearForceKillTimer();
+      stdinWriter.clearStdinTimer();
+    };
+
+    if (typeof child.once === 'function') {
+      child.once('exit', onChildExit);
+    }
+
     const onSignalAbort = () => {
       if (!isSettled) {
         terminateChildSafely();
@@ -678,7 +805,7 @@ export const invokePythonRecommender = (payload, options = {}) => {
       signal.addEventListener('abort', onSignalAbort, { once: true });
     }
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       if (!isSettled) {
         terminateChildSafely();
         const timeoutError = new Error(`ML recommender timed out after ${timeoutMs}ms`);
@@ -780,18 +907,8 @@ export const invokePythonRecommender = (payload, options = {}) => {
       }
     });
 
-    // Write JSON payload to Python stdin and close stream cleanly
-    try {
-      const jsonString = JSON.stringify(payload);
-      child.stdin?.end(jsonString, 'utf8');
-    } catch (writeErr) {
-      terminateChildSafely();
-      logger.error('Failed to write payload to Python ML stdin:', sanitizeForServerLog(writeErr.message));
-      const writeError = new Error('Failed to communicate with ML recommendation engine');
-      writeError.statusCode = 500;
-      writeError.code = 'ML_EXECUTION_FAILED';
-      settleReject(writeError);
-    }
+    // Write JSON payload to Python stdin only while stream and child remain open
+    stdinWriter.writeAndEnd();
   });
 };
 
